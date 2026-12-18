@@ -1,0 +1,80 @@
+# Hacker News Ask HN Collector
+
+A small, reliable asynchronous collector for Ask HN stories using the official Hacker News Firebase API, HTTPX, Pydantic, and SQLite.
+
+## What the collector does
+
+The collector discovers a bounded number of Ask HN story IDs, fetches each item concurrently using a reusable `httpx.AsyncClient`, validates the response structure with Pydantic while preserving extra fields, and stores the original raw JSON payload in a local SQLite database. At the end of each run, it outputs a structured summary of discovered, stored, skipped, unavailable, and failed items.
+
+## How the Hacker News API works
+
+The official Hacker News Firebase API exposes read-only JSON endpoints under `https://hacker-news.firebaseio.com/v0/`:
+
+- **Story discovery (`askstories.json`)**: Returns a JSON array of integer story IDs ordered by Ask HN ranking.
+- **Item retrieval (`item/{id}.json`)**: Returns a JSON object for a single item (story, comment, job, poll, etc.), or `null` if the item does not exist. Items may also be marked `deleted: true` or `dead: true`.
+
+### Story discovery vs. item retrieval
+
+Story discovery only returns a list of IDs—not titles, authors, or text. To inspect a story's content, the collector must perform a second phase of individual `item/{id}.json` requests bounded by a concurrency limit (`asyncio.Semaphore`).
+
+## Data flow
+
+1. **Discovery**: `HNCollector` requests `askstories.json` and slices the list to `max_stories`.
+2. **Deduplication check**: Before fetching an item, it checks SQLite for `(source, item_id)`. If already present, the item is counted under `existing_skipped` and not re-fetched.
+3. **Item fetch**: For new IDs, `HNCollector` fetches `item/{id}.json` using the shared `httpx.AsyncClient` with configured timeouts and bounded concurrency.
+4. **Validation & classification**:
+   - `null` responses are stored with `status="temporarily_unavailable"` and counted in `unavailable_items`; they are retried on subsequent runs and upgraded if the item later appears.
+   - Items with `deleted=True` or `dead=True` are stored with `status="deleted"` or `status="dead"` and counted in `unavailable_items`; they are skipped on future runs.
+   - Non-dict payloads, invalid `HNItem` schemas (including non-strict-int IDs), or mismatched `item.id != requested_id` are counted under `validation_failures` and not stored.
+   - Valid items are stored with `status="collected"` and their original raw JSON text preserved verbatim.
+5. **Summary**: Returns a `CollectionSummary` with:
+   - `ids_discovered`: Number of Ask HN IDs returned by discovery (capped at `max_stories`).
+   - `items_attempted`: Number of discovered items processed by the collector.
+   - `items_stored`: Number of items newly stored (or upgraded from `temporarily_unavailable`) with `status="collected"`.
+   - `existing_skipped`: Number of items skipped because they already exist with `collected`, `deleted`, or `dead` status.
+   - `unavailable_items`: Number of items that returned `null`, `deleted=True`, or `dead=True`.
+   - `validation_failures`: Number of items that failed schema validation, strict ID checks, or source-identity checks.
+   - `request_failures`: Number of discovery or item requests that failed due to network/timeout/HTTP errors or invalid JSON.
+
+## Deduplication
+
+Deduplication is enforced at the database level with `UNIQUE(source, item_id)` in the `raw_items` table and `INSERT OR IGNORE` in `SQLiteStorage.save_item()`. Repeated runs will not create duplicate rows and will not silently overwrite the original raw payload.
+
+## Errors, retries, and rate limiting
+
+Retryable failures use bounded retries with exponential backoff (`base_backoff * 2**attempt`):
+- Network errors (`httpx.NetworkError`) and timeouts (`httpx.TimeoutException`)
+- HTTP `429` responses (respects both numeric `Retry-After` seconds and HTTP-date `Retry-After` headers)
+- HTTP `5xx` responses
+
+Non-retryable failures (other `4xx` responses, invalid JSON, unexpected response shapes, Pydantic validation errors) fail immediately without retrying.
+
+Concurrency (`--max-concurrency`) bounds how many item requests are in flight at once via `asyncio.Semaphore`. Request rate (`--max-rps`) bounds how frequently new requests are started via an in-process `asyncio.Lock` + monotonic interval check.
+
+The CLI exits with code `1` if `request_failures > 0`, and `0` otherwise.
+
+## Running the collector and tests
+
+Install dependencies (in your Python environment):
+
+```bash
+pip install -e ".[dev]"
+```
+
+Run the collector from the CLI:
+
+```bash
+python -m hn_collector.cli --max-stories 10 --db hn_collector.db
+```
+
+Run the offline test suite (uses `httpx.MockTransport`, no internet required):
+
+```bash
+pytest
+```
+
+## Known limitations
+
+- Only numeric `Retry-After` headers (seconds) are parsed; HTTP-date `Retry-After` values fall back to exponential backoff.
+- Items already stored in SQLite are skipped on subsequent runs, so score/comment updates on previously collected stories are not re-fetched.
+- No scheduling or daemon mode is included; each invocation performs a single bounded run.
