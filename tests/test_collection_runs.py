@@ -169,6 +169,7 @@ class TestCollectionRuns:
             assert r is not None
             assert r.status == "failed"
             assert r.completed_at is not None
+            assert r.failed_count == 1
             assert r.error_summary == "unexpected: RuntimeError"
 
     def test_finalize_run_is_idempotent_and_historical_obs_without_run_id(
@@ -211,6 +212,7 @@ class TestCollectionRuns:
             assert r is not None
             assert r.status == "failed"
             assert r.completed_at is not None
+            assert r.failed_count == 1
             assert r.error_summary == "cancelled: CancelledError"
 
     def test_cancellation_during_item_processing(
@@ -246,6 +248,7 @@ class TestCollectionRuns:
             assert r is not None
             assert r.status == "failed"
             assert r.completed_at is not None
+            assert r.failed_count == 1
             assert r.error_summary == "cancelled: CancelledError"
 
     def test_unexpected_child_exception_cancels_active_sibling_before_finalization(
@@ -290,6 +293,7 @@ class TestCollectionRuns:
             r = session.scalar(select(CollectionRunRecord))
             assert r is not None
             assert r.status == "failed"
+            assert r.failed_count == 1
             assert r.error_summary == "unexpected: RuntimeError"
 
     def test_database_failure_classification_and_duplicate_discovered_ids(
@@ -358,3 +362,68 @@ class TestCollectionRuns:
                 new_snapshots_count=1,
                 unchanged_count=1,
             )
+        with pytest.raises(ValueError, match="cannot exceed attempted_count"):
+            pg_storage.finalize_run(
+                run_id,
+                status="completed",
+                discovered_count=2,
+                attempted_count=1,
+                fetched_count=2,
+            )
+        with pytest.raises(ValueError, match="cannot exceed attempted_count"):
+            pg_storage.finalize_run(
+                run_id,
+                status="completed",
+                discovered_count=2,
+                attempted_count=1,
+                skipped_count=2,
+            )
+        for bad_val in (True, False, 1.0, "1"):
+            with pytest.raises(ValueError, match="must be an integer"):
+                pg_storage.finalize_run(
+                    run_id,
+                    status="completed",
+                    discovered_count=bad_val,  # type: ignore[arg-type]
+                )
+
+    def test_retries_exhausted_counts_as_single_failure_event(
+        self, pg_storage: PostgresStorage
+    ) -> None:
+        attempts = 0
+
+        async def _noop_sleep(_: float) -> None:
+            return None
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            if request.url.path == "/v0/askstories.json":
+                return httpx.Response(200, json=[601])
+            if request.url.path == "/v0/item/601.json":
+                attempts += 1
+                return httpx.Response(503)
+            return httpx.Response(404)
+
+        async def run() -> None:
+            async with httpx.AsyncClient(
+                base_url=DEFAULT_BASE_URL,
+                transport=httpx.MockTransport(handler),
+            ) as client:
+                collector = HNCollector(
+                    pg_storage,
+                    max_stories=1,
+                    max_retries=2,
+                    client=client,
+                    sleep_func=_noop_sleep,
+                )
+                await collector.collect()
+
+        asyncio.run(run())
+        assert attempts == 3
+
+        with pg_storage._session_factory() as session:
+            r = session.scalar(select(CollectionRunRecord))
+            assert r is not None
+            assert r.status == "completed_with_errors"
+            assert r.attempted_count == 1
+            assert r.failed_count == 1
+            assert r.error_summary == "http_api=1"

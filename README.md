@@ -40,6 +40,16 @@ Story discovery only returns a list of IDs—not titles, authors, or text. To in
 
 Deduplication is enforced at the database level with `UNIQUE(source, item_id)` in the `raw_items` table and `INSERT OR IGNORE` in `SQLiteStorage.save_item()`. Repeated runs will not create duplicate rows and will not silently overwrite the original raw payload.
 
+### Collection Run Counter Semantics (`collection_runs`)
+
+- `discovered_count`: Unique story IDs returned by discovery (capped at `max_stories`).
+- `attempted_count`: Unique items processed by the collector (never double-counting retries).
+- `fetched_count`: Items that received a valid HTTP response (`collected` or `unavailable`).
+- `new_snapshots_count`: New `source_snapshots` rows created.
+- `unchanged_count`: `collected` items whose `content_hash` matched the latest snapshot.
+- `skipped_count`: Items skipped before fetching because they are in a terminal state (`deleted`/`dead`).
+- `failed_count`: Total terminal failure events (item-level failures after retries, plus `1` for a discovery failure, fatal run-level exception, or cancellation).
+
 ## Errors, retries, and rate limiting
 
 Retryable failures use bounded retries with exponential backoff (`base_backoff * 2**attempt`):

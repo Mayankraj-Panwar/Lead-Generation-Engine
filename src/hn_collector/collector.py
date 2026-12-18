@@ -431,7 +431,11 @@ class HNCollector:
             run_stats["unexpected_error"] = f"unexpected: {type(exc).__name__}"
             raise
         finally:
-            failed_count = summary.request_failures + summary.validation_failures
+            failed_count = (
+                summary.request_failures
+                + summary.validation_failures
+                + (1 if run_stats["unexpected_error"] is not None else 0)
+            )
             if run_stats["unexpected_error"] is not None or run_stats["discovery_failed"]:
                 final_status = "failed"
             elif failed_count > 0:

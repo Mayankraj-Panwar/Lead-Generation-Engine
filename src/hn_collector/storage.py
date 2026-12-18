@@ -136,16 +136,26 @@ class PostgresStorage:
             "failed_count": failed_count,
         }
         for name, val in counters.items():
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"{name} must be an integer, got {type(val).__name__}")
             if val < 0:
                 raise ValueError(f"{name} must be >= 0, got {val}")
         if attempted_count > discovered_count:
             raise ValueError(
                 f"attempted_count ({attempted_count}) cannot exceed discovered_count ({discovered_count})"
             )
+        if fetched_count > attempted_count:
+            raise ValueError(
+                f"fetched_count ({fetched_count}) cannot exceed attempted_count ({attempted_count})"
+            )
         if new_snapshots_count + unchanged_count > fetched_count:
             raise ValueError(
                 f"new_snapshots_count ({new_snapshots_count}) + unchanged_count ({unchanged_count}) "
                 f"cannot exceed fetched_count ({fetched_count})"
+            )
+        if skipped_count > attempted_count:
+            raise ValueError(
+                f"skipped_count ({skipped_count}) cannot exceed attempted_count ({attempted_count})"
             )
         if completed_at is not None and not isinstance(completed_at, datetime):
             raise ValueError("completed_at must be a datetime instance")
