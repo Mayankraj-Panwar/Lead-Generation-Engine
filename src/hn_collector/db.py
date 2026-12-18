@@ -45,6 +45,34 @@ class RawItemRecord(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False)
 
 
+class CollectionRunRecord(Base):
+    """Persistent operational record for a single collector execution."""
+
+    __tablename__ = "collection_runs"
+    __table_args__ = (
+        Index("ix_collection_runs_source_started", "source", "started_at"),
+        Index("ix_collection_runs_status", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer(), "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    source: Mapped[str] = mapped_column(String(128), nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    discovered_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    attempted_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    fetched_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    new_snapshots_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    unchanged_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    skipped_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    failed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
 class SourceItemRecord(Base):
     """Current state and lifecycle metadata for a unique (source, item_id)."""
 
@@ -125,6 +153,11 @@ class SourceObservationRecord(Base):
     snapshot_id: Mapped[int | None] = mapped_column(
         BigInteger,
         ForeignKey("source_snapshots.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    run_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("collection_runs.id", ondelete="RESTRICT"),
         nullable=True,
     )
     attempt_id: Mapped[str] = mapped_column(String(36), nullable=False)

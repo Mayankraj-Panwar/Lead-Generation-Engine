@@ -342,12 +342,47 @@ class TestPostgresSnapshots:
         th2.join()
 
         assert len(results) == 2
-        assert sum(1 for r in results if not r.idempotent_replay) == 1
-        assert sum(1 for r in results if r.idempotent_replay) == 1
-        total_obs = pg_storage.count_observations("hn", 51) + pg_storage.count_observations("hn", 52)
-        assert total_obs == 1
-        # Verify storage/sessions remain usable afterward
-        assert pg_storage.count_items("hn") >= 1
+        winners = [r for r in results if not r.idempotent_replay]
+        replays = [r for r in results if r.idempotent_replay]
+        assert len(winners) == 1
+        assert len(replays) == 1
+        assert replays[0].snapshot_id == winners[0].snapshot_id
+        assert replays[0].is_stale is False
+
+        # Exactly one source item, one snapshot, and one observation across 51 and 52
+        assert pg_storage.count_items("hn") == 1
+        assert pg_storage.count_snapshots("hn", 51) + pg_storage.count_snapshots("hn", 52) == 1
+        assert pg_storage.count_observations("hn", 51) + pg_storage.count_observations("hn", 52) == 1
+
+        # Verify surviving observation belongs to the committed source item
+        with pg_storage._session_factory() as session:
+            obs = session.scalar(
+                select(SourceObservationRecord).where(
+                    SourceObservationRecord.attempt_id == "shared-attempt-id"
+                )
+            )
+            assert obs is not None
+            assert obs.snapshot_id == winners[0].snapshot_id
+            committed_item = session.scalar(
+                select(SourceItemRecord).where(SourceItemRecord.id == obs.source_item_id)
+            )
+            assert committed_item is not None
+            assert committed_item.item_id in (51, 52)
+
+        # Subsequent independent write succeeds
+        p3 = '{"id":53,"title":"Item 53"}'
+        r3 = pg_storage.record_observation(
+            source="hn",
+            item_id=53,
+            raw_payload=p3,
+            raw_payload_hash=compute_raw_hash(p3),
+            content_hash=compute_hn_content_hash({"id": 53, "title": "Item 53"}),
+            status="collected",
+            observed_at=t0,
+            attempt_id="independent-53",
+        )
+        assert r3.created_snapshot is True
+        assert pg_storage.count_items("hn") == 2
 
     def test_unrelated_integrity_error_is_not_swallowed(
         self, pg_storage: PostgresStorage
@@ -398,3 +433,73 @@ class TestPostgresSnapshots:
         item = pg_storage.get_item("hn", 70)
         assert item["latest_content_hash"] != item["latest_raw_payload_hash"]
         assert pg_storage.count_snapshots("hn", 70) == 1
+
+    def test_idempotent_replay_returns_original_snapshot_id(
+        self, pg_storage: PostgresStorage
+    ) -> None:
+        t0 = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc)
+        t1 = t0 + timedelta(minutes=5)
+        payload = '{"id":80,"title":"Replay Fidelity"}'
+        c_hash = compute_hn_content_hash({"id": 80, "title": "Replay Fidelity"})
+        r_hash = compute_raw_hash(payload)
+
+        # 1. First observation creates a snapshot
+        r1 = pg_storage.record_observation(
+            source="hn",
+            item_id=80,
+            raw_payload=payload,
+            raw_payload_hash=r_hash,
+            content_hash=c_hash,
+            status="collected",
+            observed_at=t0,
+            attempt_id="replay-att-1",
+        )
+        assert r1.created_snapshot is True
+        assert r1.snapshot_id is not None
+
+        # 2. Replay same attempt_id -> returns original snapshot_id, no new rows
+        r1_replay = pg_storage.record_observation(
+            source="hn",
+            item_id=80,
+            raw_payload=payload,
+            raw_payload_hash=r_hash,
+            content_hash=c_hash,
+            status="collected",
+            observed_at=t1,
+            attempt_id="replay-att-1",
+        )
+        assert r1_replay.idempotent_replay is True
+        assert r1_replay.snapshot_id == r1.snapshot_id
+        assert r1_replay.is_stale is False
+        assert pg_storage.count_items("hn") == 1
+        assert pg_storage.count_snapshots("hn", 80) == 1
+        assert pg_storage.count_observations("hn", 80) == 1
+
+        # 3. Unchanged observation referencing existing snapshot, then replayed
+        r2 = pg_storage.record_observation(
+            source="hn",
+            item_id=80,
+            raw_payload=payload,
+            raw_payload_hash=r_hash,
+            content_hash=c_hash,
+            status="collected",
+            observed_at=t1,
+            attempt_id="replay-att-2",
+        )
+        assert r2.created_snapshot is False
+        assert r2.snapshot_id == r1.snapshot_id
+
+        r2_replay = pg_storage.record_observation(
+            source="hn",
+            item_id=80,
+            raw_payload=payload,
+            raw_payload_hash=r_hash,
+            content_hash=c_hash,
+            status="collected",
+            observed_at=t1 + timedelta(minutes=1),
+            attempt_id="replay-att-2",
+        )
+        assert r2_replay.idempotent_replay is True
+        assert r2_replay.snapshot_id == r1.snapshot_id
+        assert r2_replay.is_stale is False
+        assert pg_storage.count_observations("hn", 80) == 2

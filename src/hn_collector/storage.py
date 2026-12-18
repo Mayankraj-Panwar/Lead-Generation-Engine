@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
 from hn_collector.db import (
+    CollectionRunRecord,
     SourceItemRecord,
     SourceObservationRecord,
     SourceSnapshotRecord,
@@ -78,6 +79,92 @@ class PostgresStorage:
         """Return True if ``(source, item_id)`` is already tracked."""
         return self.get_item_status(source, item_id) is not None
 
+    def create_run(
+        self,
+        source: str,
+        started_at: datetime | None = None,
+    ) -> int:
+        """Create a new collection run in ``running`` status and return its ID."""
+        ts = started_at or datetime.now(timezone.utc)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        with self._session_factory() as session, session.begin():
+            run = CollectionRunRecord(
+                source=source,
+                started_at=ts,
+                status="running",
+            )
+            session.add(run)
+            session.flush()
+            return run.id
+
+    def finalize_run(
+        self,
+        run_id: int,
+        *,
+        status: str,
+        completed_at: datetime | None = None,
+        discovered_count: int = 0,
+        attempted_count: int = 0,
+        fetched_count: int = 0,
+        new_snapshots_count: int = 0,
+        unchanged_count: int = 0,
+        skipped_count: int = 0,
+        failed_count: int = 0,
+        error_summary: str | None = None,
+    ) -> bool:
+        """Idempotently finalize a ``running`` collection run.
+
+        Returns ``True`` if the run was transitioned from ``running``, or ``False``
+        if it was already finalized.
+        """
+        ts = completed_at or datetime.now(timezone.utc)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        with self._session_factory() as session, session.begin():
+            run = session.scalar(
+                select(CollectionRunRecord)
+                .where(CollectionRunRecord.id == run_id)
+                .with_for_update()
+            )
+            if run is None or run.status != "running":
+                return False
+            run.completed_at = ts
+            run.status = status
+            run.discovered_count = discovered_count
+            run.attempted_count = attempted_count
+            run.fetched_count = fetched_count
+            run.new_snapshots_count = new_snapshots_count
+            run.unchanged_count = unchanged_count
+            run.skipped_count = skipped_count
+            run.failed_count = failed_count
+            run.error_summary = error_summary
+            return True
+
+    def get_run(self, run_id: int) -> dict[str, Any] | None:
+        """Fetch a collection run record by ID."""
+        with self._session_factory() as session:
+            run = session.scalar(
+                select(CollectionRunRecord).where(CollectionRunRecord.id == run_id)
+            )
+            if run is None:
+                return None
+            return {
+                "id": run.id,
+                "source": run.source,
+                "started_at": run.started_at,
+                "completed_at": run.completed_at,
+                "status": run.status,
+                "discovered_count": run.discovered_count,
+                "attempted_count": run.attempted_count,
+                "fetched_count": run.fetched_count,
+                "new_snapshots_count": run.new_snapshots_count,
+                "unchanged_count": run.unchanged_count,
+                "skipped_count": run.skipped_count,
+                "failed_count": run.failed_count,
+                "error_summary": run.error_summary,
+            }
+
     def record_observation(
         self,
         *,
@@ -89,6 +176,7 @@ class PostgresStorage:
         status: str,
         observed_at: datetime,
         attempt_id: str | None = None,
+        run_id: int | None = None,
     ) -> ObservationResult:
         """Atomically record an observation, updating current state and snapshots."""
         if status == "collected" and not content_hash:
@@ -103,17 +191,12 @@ class PostgresStorage:
 
         with self._session_factory() as session, session.begin():
             existing_obs = session.scalar(
-                select(SourceObservationRecord.id).where(
+                select(SourceObservationRecord).where(
                     SourceObservationRecord.attempt_id == attempt_key
                 )
             )
             if existing_obs is not None:
-                return ObservationResult(
-                    created_snapshot=False,
-                    is_stale=False,
-                    idempotent_replay=True,
-                    snapshot_id=None,
-                )
+                return self._replay_result(existing_obs)
 
             item_values = {
                 "source": source,
@@ -156,17 +239,12 @@ class PostgresStorage:
 
             # Re-check idempotency after acquiring row lock
             existing_obs_after_lock = session.scalar(
-                select(SourceObservationRecord.id).where(
+                select(SourceObservationRecord).where(
                     SourceObservationRecord.attempt_id == attempt_key
                 )
             )
             if existing_obs_after_lock is not None:
-                return ObservationResult(
-                    created_snapshot=False,
-                    is_stale=False,
-                    idempotent_replay=True,
-                    snapshot_id=None,
-                )
+                return self._replay_result(existing_obs_after_lock)
 
             last_seen = (
                 item.last_seen_at.replace(tzinfo=timezone.utc)
@@ -177,6 +255,7 @@ class PostgresStorage:
                 obs_values = {
                     "source_item_id": item.id,
                     "snapshot_id": None,
+                    "run_id": run_id,
                     "attempt_id": attempt_key,
                     "observed_at": observed_at,
                     "raw_payload_hash": raw_payload_hash,
@@ -187,6 +266,9 @@ class PostgresStorage:
                 }
                 if not self._insert_observation_idempotent(session, dialect_name, obs_values):
                     session.rollback()
+                    existing_obs = self._fetch_observation_by_attempt(attempt_key)
+                    if existing_obs is not None:
+                        return self._replay_result(existing_obs)
                     return ObservationResult(
                         created_snapshot=False,
                         is_stale=False,
@@ -229,6 +311,7 @@ class PostgresStorage:
             obs_values = {
                 "source_item_id": item.id,
                 "snapshot_id": snapshot_id,
+                "run_id": run_id,
                 "attempt_id": attempt_key,
                 "observed_at": observed_at,
                 "raw_payload_hash": raw_payload_hash,
@@ -239,6 +322,9 @@ class PostgresStorage:
             }
             if not self._insert_observation_idempotent(session, dialect_name, obs_values):
                 session.rollback()
+                existing_obs = self._fetch_observation_by_attempt(attempt_key)
+                if existing_obs is not None:
+                    return self._replay_result(existing_obs)
                 return ObservationResult(
                     created_snapshot=False,
                     is_stale=False,
@@ -251,6 +337,24 @@ class PostgresStorage:
                 is_stale=False,
                 idempotent_replay=False,
                 snapshot_id=snapshot_id,
+            )
+
+    @staticmethod
+    def _replay_result(existing_obs: SourceObservationRecord) -> ObservationResult:
+        """Build an idempotent replay result from the original observation record."""
+        return ObservationResult(
+            created_snapshot=False,
+            is_stale=existing_obs.is_stale,
+            idempotent_replay=True,
+            snapshot_id=existing_obs.snapshot_id,
+        )
+
+    def _fetch_observation_by_attempt(self, attempt_key: str) -> SourceObservationRecord | None:
+        with self._session_factory() as session:
+            return session.scalar(
+                select(SourceObservationRecord).where(
+                    SourceObservationRecord.attempt_id == attempt_key
+                )
             )
 
     @staticmethod

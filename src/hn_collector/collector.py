@@ -15,10 +15,11 @@ from typing import Any
 
 import httpx
 from pydantic import ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 
 from hn_collector.hashing import compute_hn_content_hash, compute_raw_hash
 from hn_collector.models import CollectionSummary, HNItem
-from hn_collector.storage import PostgresStorage
+from hn_collector.storage import PostgresStorage, StorageError
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +212,21 @@ class HNCollector:
             raise NonRetryableError("Story ID list contained non-integer values")
         return story_ids[: self.max_stories]
 
+    @staticmethod
+    def _classify_request_error(exc: Exception) -> str:
+        if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError)):
+            return "network_timeout"
+        if isinstance(exc, httpx.HTTPStatusError):
+            return "http_api"
+        if isinstance(exc, NonRetryableError):
+            msg = str(exc)
+            if msg.startswith("HTTP "):
+                return "http_api"
+            return "invalid_response"
+        if isinstance(exc, (SQLAlchemyError, StorageError)):
+            return "database"
+        return "unexpected"
+
     async def _collect_single_item(
         self,
         client: httpx.AsyncClient,
@@ -218,6 +234,9 @@ class HNCollector:
         item_id: int,
         summary: CollectionSummary,
         lock: asyncio.Lock,
+        *,
+        run_id: int | None = None,
+        run_stats: dict[str, Any] | None = None,
     ) -> None:
         async with semaphore:
             async with lock:
@@ -227,6 +246,8 @@ class HNCollector:
             if existing_status in TERMINAL_STATUSES:
                 async with lock:
                     summary.existing_skipped += 1
+                    if run_stats is not None:
+                        run_stats["skipped_count"] += 1
                 return
 
             attempt_id = str(uuid.uuid4())
@@ -236,8 +257,13 @@ class HNCollector:
                 )
             except (httpx.HTTPError, NonRetryableError) as exc:
                 logger.error("Request failed for item %d: %s", item_id, exc)
+                category = self._classify_request_error(exc)
                 async with lock:
                     summary.request_failures += 1
+                    if run_stats is not None:
+                        run_stats["failure_categories"][category] = (
+                            run_stats["failure_categories"].get(category, 0) + 1
+                        )
                 return
 
             raw_hash = compute_raw_hash(raw_text)
@@ -252,9 +278,12 @@ class HNCollector:
                     status="temporarily_unavailable",
                     observed_at=observed_at,
                     attempt_id=attempt_id,
+                    run_id=run_id,
                 )
                 async with lock:
                     summary.unavailable_items += 1
+                    if run_stats is not None:
+                        run_stats["fetched_count"] += 1
                 return
 
             if not isinstance(parsed, dict):
@@ -265,6 +294,10 @@ class HNCollector:
                 )
                 async with lock:
                     summary.validation_failures += 1
+                    if run_stats is not None:
+                        run_stats["failure_categories"]["invalid_response"] = (
+                            run_stats["failure_categories"].get("invalid_response", 0) + 1
+                        )
                 return
 
             try:
@@ -273,6 +306,10 @@ class HNCollector:
                 logger.error("Validation failed for item %d: %s", item_id, exc)
                 async with lock:
                     summary.validation_failures += 1
+                    if run_stats is not None:
+                        run_stats["failure_categories"]["validation"] = (
+                            run_stats["failure_categories"].get("validation", 0) + 1
+                        )
                 return
 
             if item.id != item_id:
@@ -283,6 +320,10 @@ class HNCollector:
                 )
                 async with lock:
                     summary.validation_failures += 1
+                    if run_stats is not None:
+                        run_stats["failure_categories"]["validation"] = (
+                            run_stats["failure_categories"].get("validation", 0) + 1
+                        )
                 return
 
             if item.is_unavailable:
@@ -296,9 +337,12 @@ class HNCollector:
                     status=unavailable_status,
                     observed_at=observed_at,
                     attempt_id=attempt_id,
+                    run_id=run_id,
                 )
                 async with lock:
                     summary.unavailable_items += 1
+                    if run_stats is not None:
+                        run_stats["fetched_count"] += 1
                 return
 
             content_hash = compute_hn_content_hash(parsed)
@@ -311,26 +355,84 @@ class HNCollector:
                 status="collected",
                 observed_at=observed_at,
                 attempt_id=attempt_id,
+                run_id=run_id,
             )
             async with lock:
+                if run_stats is not None:
+                    run_stats["fetched_count"] += 1
                 if result.created_snapshot:
                     summary.items_stored += 1
                 else:
                     summary.existing_skipped += 1
+                    if run_stats is not None and not result.is_stale and not result.idempotent_replay:
+                        run_stats["unchanged_count"] += 1
 
     async def collect(self) -> CollectionSummary:
         """Run a full Ask HN discovery and item collection cycle."""
         summary = CollectionSummary()
         semaphore = asyncio.Semaphore(self.max_concurrency)
         lock = asyncio.Lock()
+        run_id = self.storage.create_run(self.source)
+        run_stats: dict[str, Any] = {
+            "fetched_count": 0,
+            "unchanged_count": 0,
+            "skipped_count": 0,
+            "discovery_failed": False,
+            "failure_categories": {},
+            "unexpected_error": None,
+        }
 
-        if self._external_client is not None:
-            return await self._run_with_client(
-                self._external_client, semaphore, lock, summary
+        try:
+            if self._external_client is not None:
+                return await self._run_with_client(
+                    self._external_client,
+                    semaphore,
+                    lock,
+                    summary,
+                    run_id=run_id,
+                    run_stats=run_stats,
+                )
+
+            async with self._build_client() as client:
+                return await self._run_with_client(
+                    client,
+                    semaphore,
+                    lock,
+                    summary,
+                    run_id=run_id,
+                    run_stats=run_stats,
+                )
+        except Exception as exc:
+            run_stats["unexpected_error"] = f"unexpected: {type(exc).__name__}"
+            raise
+        finally:
+            failed_count = summary.request_failures + summary.validation_failures
+            if run_stats["unexpected_error"] is not None or run_stats["discovery_failed"]:
+                final_status = "failed"
+            elif failed_count > 0:
+                final_status = "completed_with_errors"
+            else:
+                final_status = "completed"
+
+            parts: list[str] = []
+            if run_stats["unexpected_error"]:
+                parts.append(run_stats["unexpected_error"])
+            for cat, count in sorted(run_stats["failure_categories"].items()):
+                parts.append(f"{cat}={count}")
+            error_summary = "; ".join(parts) if parts else None
+
+            self.storage.finalize_run(
+                run_id,
+                status=final_status,
+                discovered_count=summary.ids_discovered,
+                attempted_count=summary.items_attempted,
+                fetched_count=run_stats["fetched_count"],
+                new_snapshots_count=summary.items_stored,
+                unchanged_count=run_stats["unchanged_count"],
+                skipped_count=run_stats["skipped_count"],
+                failed_count=failed_count,
+                error_summary=error_summary,
             )
-
-        async with self._build_client() as client:
-            return await self._run_with_client(client, semaphore, lock, summary)
 
     async def _run_with_client(
         self,
@@ -338,12 +440,21 @@ class HNCollector:
         semaphore: asyncio.Semaphore,
         lock: asyncio.Lock,
         summary: CollectionSummary,
+        *,
+        run_id: int | None = None,
+        run_stats: dict[str, Any] | None = None,
     ) -> CollectionSummary:
         try:
             story_ids = await self.discover_story_ids(client)
         except (httpx.HTTPError, NonRetryableError) as exc:
             logger.error("Story discovery failed: %s", exc)
             summary.request_failures += 1
+            if run_stats is not None:
+                run_stats["discovery_failed"] = True
+                cat = self._classify_request_error(exc)
+                run_stats["failure_categories"][cat] = (
+                    run_stats["failure_categories"].get(cat, 0) + 1
+                )
             return summary
 
         summary.ids_discovered = len(story_ids)
@@ -351,7 +462,15 @@ class HNCollector:
             return summary
 
         tasks = [
-            self._collect_single_item(client, semaphore, item_id, summary, lock)
+            self._collect_single_item(
+                client,
+                semaphore,
+                item_id,
+                summary,
+                lock,
+                run_id=run_id,
+                run_stats=run_stats,
+            )
             for item_id in story_ids
         ]
         await asyncio.gather(*tasks)
