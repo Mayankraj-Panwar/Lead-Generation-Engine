@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
-from hn_collector.db import RawItemRecord, create_db_engine
+from hn_collector.db import (
+    SourceItemRecord,
+    SourceObservationRecord,
+    SourceSnapshotRecord,
+    create_db_engine,
+)
+from hn_collector.hashing import compute_raw_hash
 
 
 class StorageError(RuntimeError):
@@ -21,13 +29,18 @@ class DatabaseUnavailableError(StorageError):
     """Raised when PostgreSQL is unreachable or misconfigured."""
 
 
-class PostgresStorage:
-    """Stores raw API payloads in PostgreSQL with explicit deduplication.
+@dataclass(frozen=True)
+class ObservationResult:
+    """Outcome of recording a single source observation."""
 
-    Deduplication is enforced via ``UNIQUE(source, item_id)``. Permanent records
-    (``collected``, ``deleted``, ``dead``) are never overwritten. Records with
-    status ``temporarily_unavailable`` can be upgraded on a subsequent run.
-    """
+    created_snapshot: bool
+    is_stale: bool
+    idempotent_replay: bool
+    snapshot_id: int | None
+
+
+class PostgresStorage:
+    """Stores source items, immutable snapshots, and observations in PostgreSQL."""
 
     def __init__(
         self,
@@ -51,17 +64,164 @@ class PostgresStorage:
             ) from exc
 
     def get_item_status(self, source: str, item_id: int) -> str | None:
-        """Return the stored status for ``(source, item_id)``, or None if absent."""
+        """Return ``current_status`` for ``(source, item_id)``, or None if absent."""
         with self._session_factory() as session:
-            stmt = select(RawItemRecord.status).where(
-                RawItemRecord.source == source,
-                RawItemRecord.item_id == item_id,
+            stmt = select(SourceItemRecord.current_status).where(
+                SourceItemRecord.source == source,
+                SourceItemRecord.item_id == item_id,
             )
             return session.scalar(stmt)
 
     def has_item(self, source: str, item_id: int) -> bool:
-        """Return True if ``(source, item_id)`` is already stored."""
+        """Return True if ``(source, item_id)`` is already tracked."""
         return self.get_item_status(source, item_id) is not None
+
+    def record_observation(
+        self,
+        *,
+        source: str,
+        item_id: int,
+        raw_payload: str,
+        raw_payload_hash: str,
+        content_hash: str | None,
+        status: str,
+        observed_at: datetime,
+        attempt_id: str | None = None,
+    ) -> ObservationResult:
+        """Atomically record an observation, updating current state and snapshots."""
+        if observed_at.tzinfo is None:
+            observed_at = observed_at.replace(tzinfo=timezone.utc)
+        attempt_key = attempt_id or str(uuid.uuid4())
+
+        with self._session_factory() as session, session.begin():
+            existing_obs = session.scalar(
+                select(SourceObservationRecord.id).where(
+                    SourceObservationRecord.attempt_id == attempt_key
+                )
+            )
+            if existing_obs is not None:
+                return ObservationResult(
+                    created_snapshot=False,
+                    is_stale=False,
+                    idempotent_replay=True,
+                    snapshot_id=None,
+                )
+
+            newly_created = False
+            try:
+                with session.begin_nested():
+                    new_item = SourceItemRecord(
+                        source=source,
+                        item_id=item_id,
+                        first_seen_at=observed_at,
+                        last_seen_at=observed_at,
+                        last_changed_at=None,
+                        latest_raw_payload_hash=raw_payload_hash,
+                        latest_content_hash=None,
+                        latest_snapshot_id=None,
+                        current_status=status,
+                    )
+                    session.add(new_item)
+                    session.flush()
+                    newly_created = True
+            except IntegrityError:
+                newly_created = False
+
+            item = session.scalar(
+                select(SourceItemRecord)
+                .where(
+                    SourceItemRecord.source == source,
+                    SourceItemRecord.item_id == item_id,
+                )
+                .with_for_update()
+            )
+            assert item is not None
+
+            # Re-check idempotency after acquiring row lock
+            existing_obs_after_lock = session.scalar(
+                select(SourceObservationRecord.id).where(
+                    SourceObservationRecord.attempt_id == attempt_key
+                )
+            )
+            if existing_obs_after_lock is not None:
+                return ObservationResult(
+                    created_snapshot=False,
+                    is_stale=False,
+                    idempotent_replay=True,
+                    snapshot_id=None,
+                )
+
+            last_seen = (
+                item.last_seen_at.replace(tzinfo=timezone.utc)
+                if item.last_seen_at.tzinfo is None
+                else item.last_seen_at
+            )
+            if not newly_created and observed_at <= last_seen:
+                obs = SourceObservationRecord(
+                    source_item_id=item.id,
+                    snapshot_id=None,
+                    attempt_id=attempt_key,
+                    observed_at=observed_at,
+                    raw_payload_hash=raw_payload_hash,
+                    content_hash=content_hash,
+                    observed_status=status,
+                    is_stale=True,
+                    raw_payload=raw_payload,
+                )
+                session.add(obs)
+                return ObservationResult(
+                    created_snapshot=False,
+                    is_stale=True,
+                    idempotent_replay=False,
+                    snapshot_id=None,
+                )
+
+            created_snapshot = False
+            snapshot_id: int | None = None
+
+            if status == "collected":
+                assert content_hash is not None
+                if item.latest_content_hash is None or item.latest_content_hash != content_hash:
+                    snapshot = SourceSnapshotRecord(
+                        source_item_id=item.id,
+                        raw_payload=raw_payload,
+                        raw_payload_hash=raw_payload_hash,
+                        content_hash=content_hash,
+                        captured_at=observed_at,
+                    )
+                    session.add(snapshot)
+                    session.flush()
+                    snapshot_id = snapshot.id
+                    item.latest_snapshot_id = snapshot.id
+                    item.latest_content_hash = content_hash
+                    item.last_changed_at = observed_at
+                    created_snapshot = True
+                else:
+                    snapshot_id = item.latest_snapshot_id
+
+            item.last_seen_at = observed_at
+            item.latest_raw_payload_hash = raw_payload_hash
+            item.current_status = status
+
+            obs = SourceObservationRecord(
+                source_item_id=item.id,
+                snapshot_id=snapshot_id,
+                attempt_id=attempt_key,
+                observed_at=observed_at,
+                raw_payload_hash=raw_payload_hash,
+                content_hash=content_hash,
+                observed_status=status,
+                is_stale=False,
+                raw_payload=None,
+            )
+            session.add(obs)
+
+            return ObservationResult(
+                created_snapshot=created_snapshot,
+                is_stale=False,
+                idempotent_replay=False,
+                snapshot_id=snapshot_id,
+            )
 
     def save_item(
         self,
@@ -71,72 +231,92 @@ class PostgresStorage:
         status: str,
         fetched_at: datetime | None = None,
     ) -> bool:
-        """Insert a raw item, or upgrade a ``temporarily_unavailable`` record.
-
-        Returns ``True`` if a row was inserted or upgraded, or ``False`` if an
-        existing permanent record was skipped.
-        """
-        timestamp = fetched_at or datetime.now(timezone.utc)
-        if timestamp.tzinfo is None:
-            timestamp = timestamp.replace(tzinfo=timezone.utc)
-
-        with self._session_factory() as session, session.begin():
-            record = RawItemRecord(
-                source=source,
-                item_id=item_id,
-                raw_payload=raw_payload,
-                fetched_at=timestamp,
-                status=status,
-            )
-            try:
-                with session.begin_nested():
-                    session.add(record)
-                    session.flush()
-                return True
-            except IntegrityError:
-                if status == "temporarily_unavailable":
-                    return False
-                stmt = (
-                    update(RawItemRecord)
-                    .where(
-                        RawItemRecord.source == source,
-                        RawItemRecord.item_id == item_id,
-                        RawItemRecord.status == "temporarily_unavailable",
-                    )
-                    .values(
-                        raw_payload=raw_payload,
-                        fetched_at=timestamp,
-                        status=status,
-                    )
-                )
-                result = session.execute(stmt)
-                return (result.rowcount or 0) > 0
+        """Convenience wrapper around ``record_observation`` for simple callers."""
+        ts = fetched_at or datetime.now(timezone.utc)
+        raw_hash = compute_raw_hash(raw_payload)
+        content_hash = raw_hash if status == "collected" else None
+        result = self.record_observation(
+            source=source,
+            item_id=item_id,
+            raw_payload=raw_payload,
+            raw_payload_hash=raw_hash,
+            content_hash=content_hash,
+            status=status,
+            observed_at=ts,
+        )
+        return not result.idempotent_replay and not result.is_stale
 
     def get_item(self, source: str, item_id: int) -> dict[str, Any] | None:
-        """Fetch a stored item record by ``(source, item_id)``."""
+        """Fetch a source item and its latest snapshot payload (if any)."""
         with self._session_factory() as session:
-            stmt = select(RawItemRecord).where(
-                RawItemRecord.source == source,
-                RawItemRecord.item_id == item_id,
+            item = session.scalar(
+                select(SourceItemRecord).where(
+                    SourceItemRecord.source == source,
+                    SourceItemRecord.item_id == item_id,
+                )
             )
-            row = session.scalar(stmt)
-            if row is None:
+            if item is None:
                 return None
+            raw_payload: str | None = None
+            if item.latest_snapshot_id is not None:
+                raw_payload = session.scalar(
+                    select(SourceSnapshotRecord.raw_payload).where(
+                        SourceSnapshotRecord.id == item.latest_snapshot_id
+                    )
+                )
             return {
-                "id": row.id,
-                "source": row.source,
-                "item_id": row.item_id,
-                "raw_payload": row.raw_payload,
-                "fetched_at": row.fetched_at,
-                "status": row.status,
+                "id": item.id,
+                "source": item.source,
+                "item_id": item.item_id,
+                "first_seen_at": item.first_seen_at,
+                "last_seen_at": item.last_seen_at,
+                "last_changed_at": item.last_changed_at,
+                "latest_raw_payload_hash": item.latest_raw_payload_hash,
+                "latest_content_hash": item.latest_content_hash,
+                "latest_snapshot_id": item.latest_snapshot_id,
+                "status": item.current_status,
+                "current_status": item.current_status,
+                "raw_payload": raw_payload,
+                "fetched_at": item.last_seen_at,
             }
 
     def count_items(self, source: str | None = None) -> int:
-        """Return total stored rows, optionally filtered by source."""
+        """Return total tracked source items, optionally filtered by source."""
         with self._session_factory() as session:
-            stmt = select(func.count()).select_from(RawItemRecord)
+            stmt = select(func.count()).select_from(SourceItemRecord)
             if source is not None:
-                stmt = stmt.where(RawItemRecord.source == source)
+                stmt = stmt.where(SourceItemRecord.source == source)
+            return int(session.scalar(stmt) or 0)
+
+    def count_snapshots(self, source: str, item_id: int) -> int:
+        """Return total snapshots for ``(source, item_id)``."""
+        with self._session_factory() as session:
+            stmt = (
+                select(func.count())
+                .select_from(SourceSnapshotRecord)
+                .join(SourceItemRecord, SourceSnapshotRecord.source_item_id == SourceItemRecord.id)
+                .where(
+                    SourceItemRecord.source == source,
+                    SourceItemRecord.item_id == item_id,
+                )
+            )
+            return int(session.scalar(stmt) or 0)
+
+    def count_observations(self, source: str, item_id: int) -> int:
+        """Return total observations for ``(source, item_id)``."""
+        with self._session_factory() as session:
+            stmt = (
+                select(func.count())
+                .select_from(SourceObservationRecord)
+                .join(
+                    SourceItemRecord,
+                    SourceObservationRecord.source_item_id == SourceItemRecord.id,
+                )
+                .where(
+                    SourceItemRecord.source == source,
+                    SourceItemRecord.item_id == item_id,
+                )
+            )
             return int(session.scalar(stmt) or 0)
 
     def close(self) -> None:

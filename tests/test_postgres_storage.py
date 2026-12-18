@@ -70,7 +70,9 @@ class TestPostgresIntegration:
 
     def test_duplicate_and_permanent_immutability(self, pg_storage: PostgresStorage) -> None:
         assert pg_storage.save_item("hacker_news_ask", 10, '{"id":10}', "collected") is True
-        assert pg_storage.save_item("hacker_news_ask", 10, '{"id":10,"new":1}', "collected") is False
+        # Identical content reuses the existing snapshot without overwriting
+        assert pg_storage.save_item("hacker_news_ask", 10, '{"id":10}', "collected") is True
+        assert pg_storage.count_snapshots("hacker_news_ask", 10) == 1
         assert pg_storage.get_item("hacker_news_ask", 10)["raw_payload"] == '{"id":10}'
 
         assert pg_storage.save_item("hacker_news_ask", 11, "null", "temporarily_unavailable") is True

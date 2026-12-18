@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -15,6 +16,7 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 
+from hn_collector.hashing import compute_hn_content_hash, compute_raw_hash
 from hn_collector.models import CollectionSummary, HNItem
 from hn_collector.storage import PostgresStorage
 
@@ -22,6 +24,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL = "https://hacker-news.firebaseio.com/v0/"
 DEFAULT_SOURCE = "hacker_news_ask"
+# Hacker News–specific terminal lifecycle states.
+TERMINAL_STATUSES = frozenset({"deleted", "dead"})
 
 
 class NonRetryableError(Exception):
@@ -87,10 +91,11 @@ class HNCollector:
 
     async def _request_json(
         self, client: httpx.AsyncClient, path: str
-    ) -> tuple[Any, str]:
+    ) -> tuple[Any, str, datetime]:
         """Fetch a relative path with bounded retries and exponential backoff.
 
-        Returns ``(parsed_json, raw_text)``.
+        Returns ``(parsed_json, raw_text, observed_at)`` where ``observed_at``
+        is the UTC timestamp captured immediately after reading the response.
         """
         last_error: Exception | None = None
 
@@ -155,7 +160,8 @@ class HNCollector:
             except (json.JSONDecodeError, ValueError) as exc:
                 raise NonRetryableError(f"Invalid JSON for {path}: {exc}") from exc
 
-            return parsed, raw_text
+            observed_at = datetime.now(timezone.utc)
+            return parsed, raw_text, observed_at
 
         if last_error is not None:
             raise last_error
@@ -195,7 +201,7 @@ class HNCollector:
 
     async def discover_story_ids(self, client: httpx.AsyncClient) -> list[int]:
         """Fetch and validate the Ask HN story ID list."""
-        parsed, _ = await self._request_json(client, "askstories.json")
+        parsed, _, _ = await self._request_json(client, "askstories.json")
         if not isinstance(parsed, list):
             raise NonRetryableError(
                 f"Expected list of story IDs, got {type(parsed).__name__}"
@@ -218,13 +224,14 @@ class HNCollector:
                 summary.items_attempted += 1
 
             existing_status = self.storage.get_item_status(self.source, item_id)
-            if existing_status in ("collected", "deleted", "dead"):
+            if existing_status in TERMINAL_STATUSES:
                 async with lock:
                     summary.existing_skipped += 1
                 return
 
+            attempt_id = str(uuid.uuid4())
             try:
-                parsed, raw_text = await self._request_json(
+                parsed, raw_text, observed_at = await self._request_json(
                     client, f"item/{item_id}.json"
                 )
             except (httpx.HTTPError, NonRetryableError) as exc:
@@ -233,12 +240,18 @@ class HNCollector:
                     summary.request_failures += 1
                 return
 
+            raw_hash = compute_raw_hash(raw_text)
+
             if parsed is None:
-                self.storage.save_item(
+                self.storage.record_observation(
                     source=self.source,
                     item_id=item_id,
                     raw_payload=raw_text,
+                    raw_payload_hash=raw_hash,
+                    content_hash=None,
                     status="temporarily_unavailable",
+                    observed_at=observed_at,
+                    attempt_id=attempt_id,
                 )
                 async with lock:
                     summary.unavailable_items += 1
@@ -274,24 +287,33 @@ class HNCollector:
 
             if item.is_unavailable:
                 unavailable_status = "deleted" if item.deleted else "dead"
-                self.storage.save_item(
+                self.storage.record_observation(
                     source=self.source,
                     item_id=item_id,
                     raw_payload=raw_text,
+                    raw_payload_hash=raw_hash,
+                    content_hash=None,
                     status=unavailable_status,
+                    observed_at=observed_at,
+                    attempt_id=attempt_id,
                 )
                 async with lock:
                     summary.unavailable_items += 1
                 return
 
-            inserted = self.storage.save_item(
+            content_hash = compute_hn_content_hash(parsed)
+            result = self.storage.record_observation(
                 source=self.source,
                 item_id=item_id,
                 raw_payload=raw_text,
+                raw_payload_hash=raw_hash,
+                content_hash=content_hash,
                 status="collected",
+                observed_at=observed_at,
+                attempt_id=attempt_id,
             )
             async with lock:
-                if inserted:
+                if result.created_snapshot:
                     summary.items_stored += 1
                 else:
                     summary.existing_skipped += 1

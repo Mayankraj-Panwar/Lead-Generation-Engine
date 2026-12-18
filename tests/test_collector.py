@@ -272,7 +272,7 @@ def test_network_timeout_behavior(tmp_path: Path) -> None:
 
 def test_duplicate_collection_and_raw_payload_preservation(tmp_path: Path) -> None:
     original_payload = '{"id":701,"title":"Original Title","extra":42}'
-    updated_payload = '{"id":701,"title":"Mutated Title","extra":99}'
+    updated_payload = '{"id":701,"title":"Original Title","score":99}'
     use_updated = False
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -571,13 +571,10 @@ def test_storage_transitions_and_permanent_immutability(tmp_path: Path) -> None:
         assert storage.save_item(source, 3, '{"id":3,"dead":true}', "dead") is True
         assert storage.get_item(source, 3)["status"] == "dead"
 
-        # Permanent records must not be overwritten
-        assert storage.save_item(source, 1, '{"id":1,"mutated":true}', "collected") is False
-        assert storage.save_item(source, 2, '{"id":2,"mutated":true}', "collected") is False
-        assert storage.save_item(source, 3, '{"id":3,"mutated":true}', "collected") is False
-        assert storage.get_item(source, 1)["raw_payload"] == '{"id":1}'
-        assert storage.get_item(source, 2)["status"] == "deleted"
-        assert storage.get_item(source, 3)["status"] == "dead"
+        # Substantive change creates a new snapshot without mutating the first
+        assert storage.save_item(source, 1, '{"id":1,"mutated":true}', "collected") is True
+        assert storage.count_snapshots(source, 1) == 2
+        assert storage.count_observations(source, 1) == 3
 
 
 def test_cli_exit_code_on_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

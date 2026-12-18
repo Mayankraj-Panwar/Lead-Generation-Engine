@@ -5,7 +5,18 @@ from __future__ import annotations
 import os
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, Integer, String, Text, UniqueConstraint, create_engine
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    create_engine,
+)
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -32,6 +43,97 @@ class RawItemRecord(Base):
     raw_payload: Mapped[str] = mapped_column(Text, nullable=False)
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+class SourceItemRecord(Base):
+    """Current state and lifecycle metadata for a unique (source, item_id)."""
+
+    __tablename__ = "source_items"
+    __table_args__ = (
+        UniqueConstraint("source", "item_id", name="uq_source_items_source_item_id"),
+        Index("ix_source_items_current_status", "current_status"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer(), "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    source: Mapped[str] = mapped_column(String(128), nullable=False)
+    item_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    latest_raw_payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    latest_content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    latest_snapshot_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "source_snapshots.id",
+            ondelete="RESTRICT",
+            use_alter=True,
+            name="fk_source_items_latest_snapshot_id",
+        ),
+        nullable=True,
+    )
+    current_status: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+class SourceSnapshotRecord(Base):
+    """Immutable full API response snapshot stored on first capture or content change."""
+
+    __tablename__ = "source_snapshots"
+    __table_args__ = (
+        Index("ix_source_snapshots_item_captured", "source_item_id", "captured_at"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer(), "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    source_item_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("source_items.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    raw_payload: Mapped[str] = mapped_column(Text, nullable=False)
+    raw_payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class SourceObservationRecord(Base):
+    """Append-only log of every fetch observation."""
+
+    __tablename__ = "source_observations"
+    __table_args__ = (
+        UniqueConstraint("attempt_id", name="uq_source_observations_attempt_id"),
+        Index("ix_source_observations_item_observed", "source_item_id", "observed_at"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer(), "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    source_item_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("source_items.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    snapshot_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("source_snapshots.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    attempt_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    raw_payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    observed_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    is_stale: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    raw_payload: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 def get_database_url(database_url: str | None = None) -> str:
