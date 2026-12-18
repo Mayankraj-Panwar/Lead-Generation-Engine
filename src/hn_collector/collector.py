@@ -16,7 +16,7 @@ import httpx
 from pydantic import ValidationError
 
 from hn_collector.models import CollectionSummary, HNItem
-from hn_collector.storage import SQLiteStorage
+from hn_collector.storage import PostgresStorage
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +33,7 @@ class HNCollector:
 
     def __init__(
         self,
-        storage: SQLiteStorage,
+        storage: PostgresStorage,
         *,
         base_url: str = DEFAULT_BASE_URL,
         source: str = DEFAULT_SOURCE,

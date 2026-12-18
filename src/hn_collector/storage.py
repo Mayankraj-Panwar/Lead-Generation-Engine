@@ -1,50 +1,63 @@
-"""SQLite persistence layer for raw Hacker News API responses."""
+"""PostgreSQL persistence layer using SQLAlchemy 2.x."""
 
 from __future__ import annotations
 
-import sqlite3
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
+from sqlalchemy import func, select, text, update
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import sessionmaker
 
-class SQLiteStorage:
-    """Stores raw API payloads in SQLite with explicit deduplication.
+from hn_collector.db import RawItemRecord, create_db_engine
 
-    Deduplication is enforced via a ``UNIQUE(source, item_id)`` constraint.
-    Repeated runs use ``INSERT OR IGNORE`` so existing records are never
-    silently overwritten.
+
+class StorageError(RuntimeError):
+    """Base error for storage operations."""
+
+
+class DatabaseUnavailableError(StorageError):
+    """Raised when PostgreSQL is unreachable or misconfigured."""
+
+
+class PostgresStorage:
+    """Stores raw API payloads in PostgreSQL with explicit deduplication.
+
+    Deduplication is enforced via ``UNIQUE(source, item_id)``. Permanent records
+    (``collected``, ``deleted``, ``dead``) are never overwritten. Records with
+    status ``temporarily_unavailable`` can be upgraded on a subsequent run.
     """
 
-    def __init__(self, db_path: str | Path = "hn_collector.db") -> None:
-        self.db_path = Path(db_path)
-        self._conn = sqlite3.connect(self.db_path)
-        self._conn.row_factory = sqlite3.Row
-        self._init_schema()
+    def __init__(
+        self,
+        database_url: str | None = None,
+        *,
+        engine: Engine | None = None,
+    ) -> None:
+        self._owns_engine = engine is None
+        self.engine = engine if engine is not None else create_db_engine(database_url)
+        self._session_factory = sessionmaker(bind=self.engine, expire_on_commit=False)
 
-    def _init_schema(self) -> None:
-        with self._conn:
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS raw_items (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    source TEXT NOT NULL,
-                    item_id INTEGER NOT NULL,
-                    raw_payload TEXT NOT NULL,
-                    fetched_at TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    UNIQUE(source, item_id)
-                )
-                """
-            )
+    def verify_connection(self) -> None:
+        """Verify that PostgreSQL is reachable; raise DatabaseUnavailableError otherwise."""
+        try:
+            with self.engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+        except SQLAlchemyError as exc:
+            raise DatabaseUnavailableError(
+                "Unable to connect to PostgreSQL. Ensure the PostgreSQL service is "
+                "running, the database exists, and DATABASE_URL is configured correctly."
+            ) from exc
 
     def get_item_status(self, source: str, item_id: int) -> str | None:
         """Return the stored status for ``(source, item_id)``, or None if absent."""
-        row = self._conn.execute(
-            "SELECT status FROM raw_items WHERE source = ? AND item_id = ? LIMIT 1",
-            (source, item_id),
-        ).fetchone()
-        return str(row["status"]) if row is not None else None
+        with self._session_factory() as session:
+            stmt = select(RawItemRecord.status).where(
+                RawItemRecord.source == source,
+                RawItemRecord.item_id == item_id,
+            )
+            return session.scalar(stmt)
 
     def has_item(self, source: str, item_id: int) -> bool:
         """Return True if ``(source, item_id)`` is already stored."""
@@ -56,67 +69,82 @@ class SQLiteStorage:
         item_id: int,
         raw_payload: str,
         status: str,
-        fetched_at: str | None = None,
+        fetched_at: datetime | None = None,
     ) -> bool:
         """Insert a raw item, or upgrade a ``temporarily_unavailable`` record.
 
-        Records with status ``collected``, ``deleted``, or ``dead`` are never
-        overwritten. Returns ``True`` if a row was inserted or upgraded, or
-        ``False`` if an existing permanent record was skipped.
+        Returns ``True`` if a row was inserted or upgraded, or ``False`` if an
+        existing permanent record was skipped.
         """
-        timestamp = fetched_at or datetime.now(timezone.utc).isoformat()
-        with self._conn:
-            cursor = self._conn.execute(
-                """
-                INSERT OR IGNORE INTO raw_items (
-                    source, item_id, raw_payload, fetched_at, status
-                ) VALUES (?, ?, ?, ?, ?)
-                """,
-                (source, item_id, raw_payload, timestamp, status),
-            )
-            if cursor.rowcount > 0:
-                return True
+        timestamp = fetched_at or datetime.now(timezone.utc)
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
 
-            if status != "temporarily_unavailable":
-                update_cursor = self._conn.execute(
-                    """
-                    UPDATE raw_items
-                    SET raw_payload = ?, fetched_at = ?, status = ?
-                    WHERE source = ? AND item_id = ? AND status = 'temporarily_unavailable'
-                    """,
-                    (raw_payload, timestamp, status, source, item_id),
+        with self._session_factory() as session, session.begin():
+            record = RawItemRecord(
+                source=source,
+                item_id=item_id,
+                raw_payload=raw_payload,
+                fetched_at=timestamp,
+                status=status,
+            )
+            try:
+                with session.begin_nested():
+                    session.add(record)
+                    session.flush()
+                return True
+            except IntegrityError:
+                if status == "temporarily_unavailable":
+                    return False
+                stmt = (
+                    update(RawItemRecord)
+                    .where(
+                        RawItemRecord.source == source,
+                        RawItemRecord.item_id == item_id,
+                        RawItemRecord.status == "temporarily_unavailable",
+                    )
+                    .values(
+                        raw_payload=raw_payload,
+                        fetched_at=timestamp,
+                        status=status,
+                    )
                 )
-                return update_cursor.rowcount > 0
-            return False
+                result = session.execute(stmt)
+                return (result.rowcount or 0) > 0
 
     def get_item(self, source: str, item_id: int) -> dict[str, Any] | None:
         """Fetch a stored item record by ``(source, item_id)``."""
-        row = self._conn.execute(
-            """
-            SELECT source, item_id, raw_payload, fetched_at, status
-            FROM raw_items
-            WHERE source = ? AND item_id = ?
-            """,
-            (source, item_id),
-        ).fetchone()
-        return dict(row) if row is not None else None
+        with self._session_factory() as session:
+            stmt = select(RawItemRecord).where(
+                RawItemRecord.source == source,
+                RawItemRecord.item_id == item_id,
+            )
+            row = session.scalar(stmt)
+            if row is None:
+                return None
+            return {
+                "id": row.id,
+                "source": row.source,
+                "item_id": row.item_id,
+                "raw_payload": row.raw_payload,
+                "fetched_at": row.fetched_at,
+                "status": row.status,
+            }
 
     def count_items(self, source: str | None = None) -> int:
         """Return total stored rows, optionally filtered by source."""
-        if source is None:
-            row = self._conn.execute("SELECT COUNT(*) FROM raw_items").fetchone()
-        else:
-            row = self._conn.execute(
-                "SELECT COUNT(*) FROM raw_items WHERE source = ?",
-                (source,),
-            ).fetchone()
-        return int(row[0])
+        with self._session_factory() as session:
+            stmt = select(func.count()).select_from(RawItemRecord)
+            if source is not None:
+                stmt = stmt.where(RawItemRecord.source == source)
+            return int(session.scalar(stmt) or 0)
 
     def close(self) -> None:
-        """Close the underlying SQLite connection."""
-        self._conn.close()
+        """Dispose the SQLAlchemy engine if owned by this instance."""
+        if self._owns_engine:
+            self.engine.dispose()
 
-    def __enter__(self) -> SQLiteStorage:
+    def __enter__(self) -> PostgresStorage:
         return self
 
     def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:

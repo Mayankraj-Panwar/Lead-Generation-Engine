@@ -53,24 +53,51 @@ Concurrency (`--max-concurrency`) bounds how many item requests are in flight at
 
 The CLI exits with code `1` if `request_failures > 0`, and `0` otherwise.
 
-## Running the collector and tests
+## Running the collector and tests (Windows + PostgreSQL)
 
-Install dependencies (in your Python environment):
+### 1. PostgreSQL prerequisites
 
-```bash
+Install PostgreSQL 17 locally on Windows (no Docker required) and ensure the `postgresql-x64-17` service is running. Create the application and test databases:
+
+```powershell
+createdb -U postgres lead_gen
+createdb -U postgres lead_gen_test
+```
+
+### 2. Environment configuration
+
+Copy `.env.example` to `.env` (or set environment variables in PowerShell):
+
+```powershell
+$env:DATABASE_URL = "postgresql+psycopg://postgres:YOUR_PASSWORD@localhost:5432/lead_gen"
+$env:TEST_DATABASE_URL = "postgresql+psycopg://postgres:YOUR_PASSWORD@localhost:5432/lead_gen_test"
+```
+
+### 3. Install dependencies
+
+```powershell
 pip install -e ".[dev]"
 ```
 
-Run the collector from the CLI:
+### 4. Apply Alembic migrations
 
-```bash
-python -m hn_collector.cli --max-stories 10 --db hn_collector.db
+```powershell
+alembic upgrade head
+alembic current
 ```
 
-Run the offline test suite (uses `httpx.MockTransport`, no internet required):
+### 5. Run the collector
 
-```bash
-pytest
+```powershell
+python -m hn_collector.cli --max-stories 10
+```
+
+### 6. Run the test suite
+
+All HTTP tests use `httpx.MockTransport` (offline). PostgreSQL integration tests run against `TEST_DATABASE_URL` when set:
+
+```powershell
+pytest -v
 ```
 
 ## Known limitations

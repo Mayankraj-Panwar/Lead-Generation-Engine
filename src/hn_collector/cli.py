@@ -6,9 +6,11 @@ import argparse
 import asyncio
 import json
 import logging
+import sys
 
 from hn_collector.collector import HNCollector
-from hn_collector.storage import SQLiteStorage
+from hn_collector.db import DatabaseConfigError
+from hn_collector.storage import DatabaseUnavailableError, PostgresStorage
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -16,9 +18,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Collect Ask HN stories from the official Hacker News API."
     )
     parser.add_argument(
-        "--db",
-        default="hn_collector.db",
-        help="Path to SQLite database file (default: hn_collector.db)",
+        "--database-url",
+        default=None,
+        help="PostgreSQL connection URL (defaults to DATABASE_URL env var)",
     )
     parser.add_argument(
         "--max-stories",
@@ -65,7 +67,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 async def _run(args: argparse.Namespace) -> dict[str, int]:
-    with SQLiteStorage(args.db) as storage:
+    with PostgresStorage(args.database_url) as storage:
+        storage.verify_connection()
         collector = HNCollector(
             storage,
             max_stories=args.max_stories,
@@ -84,7 +87,11 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     args = parse_args(argv)
-    summary = asyncio.run(_run(args))
+    try:
+        summary = asyncio.run(_run(args))
+    except (DatabaseConfigError, DatabaseUnavailableError) as exc:
+        print(f"Database error: {exc}", file=sys.stderr)
+        return 1
     print(json.dumps(summary, indent=2))
     return 1 if summary["request_failures"] > 0 else 0
 

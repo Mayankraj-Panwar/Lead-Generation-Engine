@@ -4,13 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
 import pytest
+from sqlalchemy import create_engine
 
 from hn_collector.collector import DEFAULT_BASE_URL, HNCollector
-from hn_collector.storage import SQLiteStorage
+from hn_collector.db import Base
+from hn_collector.storage import PostgresStorage
+
+
+@contextmanager
+def _temp_storage(db_path: Path):
+    engine = create_engine(f"sqlite:///{db_path}")
+    Base.metadata.create_all(engine)
+    try:
+        with PostgresStorage(engine=engine) as storage:
+            yield storage
+    finally:
+        engine.dispose()
 
 
 async def _noop_sleep(_: float) -> None:
@@ -49,7 +63,7 @@ def test_successful_discovery_and_item_retrieval(tmp_path: Path) -> None:
     db_path = tmp_path / "test.db"
 
     async def run() -> None:
-        with SQLiteStorage(db_path) as storage:
+        with _temp_storage(db_path) as storage:
             async with _make_client(handler) as client:
                 collector = HNCollector(
                     storage,
@@ -86,7 +100,7 @@ def test_missing_deleted_and_dead_items(tmp_path: Path) -> None:
     db_path = tmp_path / "unavailable.db"
 
     async def run() -> None:
-        with SQLiteStorage(db_path) as storage:
+        with _temp_storage(db_path) as storage:
             async with _make_client(handler) as client:
                 collector = HNCollector(
                     storage,
@@ -123,7 +137,7 @@ def test_invalid_json_and_unexpected_response_shape(tmp_path: Path) -> None:
     db_path = tmp_path / "invalid.db"
 
     async def run() -> None:
-        with SQLiteStorage(db_path) as storage:
+        with _temp_storage(db_path) as storage:
             async with _make_client(handler) as client:
                 collector = HNCollector(
                     storage,
@@ -163,7 +177,7 @@ def test_http_429_retry_respects_retry_after(tmp_path: Path) -> None:
     db_path = tmp_path / "429.db"
 
     async def run() -> None:
-        with SQLiteStorage(db_path) as storage:
+        with _temp_storage(db_path) as storage:
             async with _make_client(handler) as client:
                 collector = HNCollector(
                     storage,
@@ -203,7 +217,7 @@ def test_http_5xx_retry_behavior(tmp_path: Path) -> None:
     db_path = tmp_path / "5xx.db"
 
     async def run() -> None:
-        with SQLiteStorage(db_path) as storage:
+        with _temp_storage(db_path) as storage:
             async with _make_client(handler) as client:
                 collector = HNCollector(
                     storage,
@@ -238,7 +252,7 @@ def test_network_timeout_behavior(tmp_path: Path) -> None:
     db_path = tmp_path / "timeout.db"
 
     async def run() -> None:
-        with SQLiteStorage(db_path) as storage:
+        with _temp_storage(db_path) as storage:
             async with _make_client(handler) as client:
                 collector = HNCollector(
                     storage,
@@ -277,7 +291,7 @@ def test_duplicate_collection_and_raw_payload_preservation(tmp_path: Path) -> No
 
     async def run() -> None:
         nonlocal use_updated
-        with SQLiteStorage(db_path) as storage:
+        with _temp_storage(db_path) as storage:
             async with _make_client(handler) as client:
                 collector = HNCollector(
                     storage,
@@ -323,7 +337,7 @@ def test_concurrency_limits(tmp_path: Path) -> None:
     db_path = tmp_path / "concurrency.db"
 
     async def run() -> None:
-        with SQLiteStorage(db_path) as storage:
+        with _temp_storage(db_path) as storage:
             async with _make_client(handler) as client:
                 collector = HNCollector(
                     storage,
@@ -356,7 +370,7 @@ def test_source_identity_mismatch_and_strict_int_id(tmp_path: Path) -> None:
     db_path = tmp_path / "identity.db"
 
     async def run() -> None:
-        with SQLiteStorage(db_path) as storage:
+        with _temp_storage(db_path) as storage:
             async with _make_client(handler) as client:
                 collector = HNCollector(
                     storage,
@@ -391,7 +405,7 @@ def test_temporarily_unavailable_retried_and_upgraded(tmp_path: Path) -> None:
 
     async def run() -> None:
         nonlocal available_now
-        with SQLiteStorage(db_path) as storage:
+        with _temp_storage(db_path) as storage:
             async with _make_client(handler) as client:
                 collector = HNCollector(
                     storage,
@@ -415,7 +429,7 @@ def test_temporarily_unavailable_retried_and_upgraded(tmp_path: Path) -> None:
 
 def test_config_validation(tmp_path: Path) -> None:
     db_path = tmp_path / "cfg.db"
-    with SQLiteStorage(db_path) as storage:
+    with _temp_storage(db_path) as storage:
         with pytest.raises(ValueError):
             HNCollector(storage, max_stories=-1)
         with pytest.raises(ValueError):
@@ -465,7 +479,7 @@ def test_http_429_retry_after_http_date(tmp_path: Path) -> None:
     db_path = tmp_path / "http_date.db"
 
     async def run() -> None:
-        with SQLiteStorage(db_path) as storage:
+        with _temp_storage(db_path) as storage:
             async with _make_client(handler) as client:
                 collector = HNCollector(
                     storage,
@@ -512,7 +526,7 @@ def test_rate_limiting_enforces_interval(tmp_path: Path) -> None:
     db_path = tmp_path / "ratelimit.db"
 
     async def run() -> None:
-        with SQLiteStorage(db_path) as storage:
+        with _temp_storage(db_path) as storage:
             async with _make_client(handler) as client:
                 collector = HNCollector(
                     storage,
@@ -538,7 +552,7 @@ def test_rate_limiting_enforces_interval(tmp_path: Path) -> None:
 
 def test_storage_transitions_and_permanent_immutability(tmp_path: Path) -> None:
     db_path = tmp_path / "transitions.db"
-    with SQLiteStorage(db_path) as storage:
+    with _temp_storage(db_path) as storage:
         source = "hacker_news_ask"
 
         # temporarily_unavailable -> collected
@@ -574,5 +588,5 @@ def test_cli_exit_code_on_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         return CollectionSummary(request_failures=1).to_dict()
 
     monkeypatch.setattr(cli, "_run", fake_run)
-    assert cli.main(["--db", str(tmp_path / "cli.db")]) == 1
+    assert cli.main(["--database-url", "postgresql+psycopg://u:p@localhost/db"]) == 1
 

@@ -144,3 +144,9 @@ $RECYCLE.BIN/
 # Linux
 *~
 .directory
+
+# Environment & local databases
+.env
+*.db
+__pycache__/
+.pytest_cache/
