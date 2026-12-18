@@ -210,7 +210,9 @@ class HNCollector:
         story_ids = [item for item in parsed if isinstance(item, int) and not isinstance(item, bool)]
         if len(story_ids) != len(parsed):
             raise NonRetryableError("Story ID list contained non-integer values")
-        return story_ids[: self.max_stories]
+        # Deduplicate while preserving order so duplicate feed IDs cannot inflate counters
+        unique_ids = list(dict.fromkeys(story_ids))
+        return unique_ids[: self.max_stories]
 
     @staticmethod
     def _classify_request_error(exc: Exception) -> str:
@@ -242,7 +244,17 @@ class HNCollector:
             async with lock:
                 summary.items_attempted += 1
 
-            existing_status = self.storage.get_item_status(self.source, item_id)
+            try:
+                existing_status = self.storage.get_item_status(self.source, item_id)
+            except (SQLAlchemyError, StorageError) as exc:
+                logger.error("Database error checking status for item %d: %s", item_id, exc)
+                async with lock:
+                    summary.request_failures += 1
+                    if run_stats is not None:
+                        run_stats["failure_categories"]["database"] = (
+                            run_stats["failure_categories"].get("database", 0) + 1
+                        )
+                return
             if existing_status in TERMINAL_STATUSES:
                 async with lock:
                     summary.existing_skipped += 1
@@ -268,95 +280,105 @@ class HNCollector:
 
             raw_hash = compute_raw_hash(raw_text)
 
-            if parsed is None:
-                self.storage.record_observation(
-                    source=self.source,
-                    item_id=item_id,
-                    raw_payload=raw_text,
-                    raw_payload_hash=raw_hash,
-                    content_hash=None,
-                    status="temporarily_unavailable",
-                    observed_at=observed_at,
-                    attempt_id=attempt_id,
-                    run_id=run_id,
-                )
-                async with lock:
-                    summary.unavailable_items += 1
-                    if run_stats is not None:
-                        run_stats["fetched_count"] += 1
-                return
-
-            if not isinstance(parsed, dict):
-                logger.error(
-                    "Unexpected item shape for %d: %s",
-                    item_id,
-                    type(parsed).__name__,
-                )
-                async with lock:
-                    summary.validation_failures += 1
-                    if run_stats is not None:
-                        run_stats["failure_categories"]["invalid_response"] = (
-                            run_stats["failure_categories"].get("invalid_response", 0) + 1
-                        )
-                return
-
             try:
-                item = HNItem.model_validate(parsed)
-            except ValidationError as exc:
-                logger.error("Validation failed for item %d: %s", item_id, exc)
-                async with lock:
-                    summary.validation_failures += 1
-                    if run_stats is not None:
-                        run_stats["failure_categories"]["validation"] = (
-                            run_stats["failure_categories"].get("validation", 0) + 1
-                        )
-                return
+                if parsed is None:
+                    self.storage.record_observation(
+                        source=self.source,
+                        item_id=item_id,
+                        raw_payload=raw_text,
+                        raw_payload_hash=raw_hash,
+                        content_hash=None,
+                        status="temporarily_unavailable",
+                        observed_at=observed_at,
+                        attempt_id=attempt_id,
+                        run_id=run_id,
+                    )
+                    async with lock:
+                        summary.unavailable_items += 1
+                        if run_stats is not None:
+                            run_stats["fetched_count"] += 1
+                    return
 
-            if item.id != item_id:
-                logger.error(
-                    "Mismatched item ID: requested %d, got %d",
-                    item_id,
-                    item.id,
-                )
-                async with lock:
-                    summary.validation_failures += 1
-                    if run_stats is not None:
-                        run_stats["failure_categories"]["validation"] = (
-                            run_stats["failure_categories"].get("validation", 0) + 1
-                        )
-                return
+                if not isinstance(parsed, dict):
+                    logger.error(
+                        "Unexpected item shape for %d: %s",
+                        item_id,
+                        type(parsed).__name__,
+                    )
+                    async with lock:
+                        summary.validation_failures += 1
+                        if run_stats is not None:
+                            run_stats["failure_categories"]["invalid_response"] = (
+                                run_stats["failure_categories"].get("invalid_response", 0) + 1
+                            )
+                    return
 
-            if item.is_unavailable:
-                unavailable_status = "deleted" if item.deleted else "dead"
-                self.storage.record_observation(
+                try:
+                    item = HNItem.model_validate(parsed)
+                except ValidationError as exc:
+                    logger.error("Validation failed for item %d: %s", item_id, exc)
+                    async with lock:
+                        summary.validation_failures += 1
+                        if run_stats is not None:
+                            run_stats["failure_categories"]["validation"] = (
+                                run_stats["failure_categories"].get("validation", 0) + 1
+                            )
+                    return
+
+                if item.id != item_id:
+                    logger.error(
+                        "Mismatched item ID: requested %d, got %d",
+                        item_id,
+                        item.id,
+                    )
+                    async with lock:
+                        summary.validation_failures += 1
+                        if run_stats is not None:
+                            run_stats["failure_categories"]["validation"] = (
+                                run_stats["failure_categories"].get("validation", 0) + 1
+                            )
+                    return
+
+                if item.is_unavailable:
+                    unavailable_status = "deleted" if item.deleted else "dead"
+                    self.storage.record_observation(
+                        source=self.source,
+                        item_id=item_id,
+                        raw_payload=raw_text,
+                        raw_payload_hash=raw_hash,
+                        content_hash=None,
+                        status=unavailable_status,
+                        observed_at=observed_at,
+                        attempt_id=attempt_id,
+                        run_id=run_id,
+                    )
+                    async with lock:
+                        summary.unavailable_items += 1
+                        if run_stats is not None:
+                            run_stats["fetched_count"] += 1
+                    return
+
+                content_hash = compute_hn_content_hash(parsed)
+                result = self.storage.record_observation(
                     source=self.source,
                     item_id=item_id,
                     raw_payload=raw_text,
                     raw_payload_hash=raw_hash,
-                    content_hash=None,
-                    status=unavailable_status,
+                    content_hash=content_hash,
+                    status="collected",
                     observed_at=observed_at,
                     attempt_id=attempt_id,
                     run_id=run_id,
                 )
+            except (SQLAlchemyError, StorageError) as exc:
+                logger.error("Database error persisting item %d: %s", item_id, exc)
                 async with lock:
-                    summary.unavailable_items += 1
+                    summary.request_failures += 1
                     if run_stats is not None:
-                        run_stats["fetched_count"] += 1
+                        run_stats["failure_categories"]["database"] = (
+                            run_stats["failure_categories"].get("database", 0) + 1
+                        )
                 return
-
-            content_hash = compute_hn_content_hash(parsed)
-            result = self.storage.record_observation(
-                source=self.source,
-                item_id=item_id,
-                raw_payload=raw_text,
-                raw_payload_hash=raw_hash,
-                content_hash=content_hash,
-                status="collected",
-                observed_at=observed_at,
-                attempt_id=attempt_id,
-                run_id=run_id,
-            )
             async with lock:
                 if run_stats is not None:
                     run_stats["fetched_count"] += 1
@@ -402,6 +424,9 @@ class HNCollector:
                     run_id=run_id,
                     run_stats=run_stats,
                 )
+        except asyncio.CancelledError:
+            run_stats["unexpected_error"] = "cancelled: CancelledError"
+            raise
         except Exception as exc:
             run_stats["unexpected_error"] = f"unexpected: {type(exc).__name__}"
             raise
@@ -421,18 +446,25 @@ class HNCollector:
                 parts.append(f"{cat}={count}")
             error_summary = "; ".join(parts) if parts else None
 
-            self.storage.finalize_run(
-                run_id,
-                status=final_status,
-                discovered_count=summary.ids_discovered,
-                attempted_count=summary.items_attempted,
-                fetched_count=run_stats["fetched_count"],
-                new_snapshots_count=summary.items_stored,
-                unchanged_count=run_stats["unchanged_count"],
-                skipped_count=run_stats["skipped_count"],
-                failed_count=failed_count,
-                error_summary=error_summary,
-            )
+            try:
+                self.storage.finalize_run(
+                    run_id,
+                    status=final_status,
+                    discovered_count=summary.ids_discovered,
+                    attempted_count=summary.items_attempted,
+                    fetched_count=run_stats["fetched_count"],
+                    new_snapshots_count=summary.items_stored,
+                    unchanged_count=run_stats["unchanged_count"],
+                    skipped_count=run_stats["skipped_count"],
+                    failed_count=failed_count,
+                    error_summary=error_summary,
+                )
+            except Exception as finalize_exc:
+                logger.exception(
+                    "Failed to finalize collection run %d: %s",
+                    run_id,
+                    type(finalize_exc).__name__,
+                )
 
     async def _run_with_client(
         self,
@@ -462,16 +494,25 @@ class HNCollector:
             return summary
 
         tasks = [
-            self._collect_single_item(
-                client,
-                semaphore,
-                item_id,
-                summary,
-                lock,
-                run_id=run_id,
-                run_stats=run_stats,
+            asyncio.create_task(
+                self._collect_single_item(
+                    client,
+                    semaphore,
+                    item_id,
+                    summary,
+                    lock,
+                    run_id=run_id,
+                    run_stats=run_stats,
+                )
             )
             for item_id in story_ids
         ]
-        await asyncio.gather(*tasks)
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         return summary

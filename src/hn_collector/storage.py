@@ -24,6 +24,9 @@ from hn_collector.db import (
 from hn_collector.hashing import compute_hn_content_hash, compute_raw_hash
 
 
+PERMITTED_RUN_TERMINAL_STATUSES = frozenset({"completed", "completed_with_errors", "failed"})
+
+
 class StorageError(RuntimeError):
     """Base error for storage operations."""
 
@@ -118,6 +121,35 @@ class PostgresStorage:
         Returns ``True`` if the run was transitioned from ``running``, or ``False``
         if it was already finalized.
         """
+        if status not in PERMITTED_RUN_TERMINAL_STATUSES:
+            raise ValueError(
+                f"Invalid terminal run status {status!r}; expected one of "
+                f"{sorted(PERMITTED_RUN_TERMINAL_STATUSES)}"
+            )
+        counters = {
+            "discovered_count": discovered_count,
+            "attempted_count": attempted_count,
+            "fetched_count": fetched_count,
+            "new_snapshots_count": new_snapshots_count,
+            "unchanged_count": unchanged_count,
+            "skipped_count": skipped_count,
+            "failed_count": failed_count,
+        }
+        for name, val in counters.items():
+            if val < 0:
+                raise ValueError(f"{name} must be >= 0, got {val}")
+        if attempted_count > discovered_count:
+            raise ValueError(
+                f"attempted_count ({attempted_count}) cannot exceed discovered_count ({discovered_count})"
+            )
+        if new_snapshots_count + unchanged_count > fetched_count:
+            raise ValueError(
+                f"new_snapshots_count ({new_snapshots_count}) + unchanged_count ({unchanged_count}) "
+                f"cannot exceed fetched_count ({fetched_count})"
+            )
+        if completed_at is not None and not isinstance(completed_at, datetime):
+            raise ValueError("completed_at must be a datetime instance")
+
         ts = completed_at or datetime.now(timezone.utc)
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=timezone.utc)
