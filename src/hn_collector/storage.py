@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import func, select, text
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
 from hn_collector.db import (
@@ -18,7 +20,7 @@ from hn_collector.db import (
     SourceSnapshotRecord,
     create_db_engine,
 )
-from hn_collector.hashing import compute_raw_hash
+from hn_collector.hashing import compute_hn_content_hash, compute_raw_hash
 
 
 class StorageError(RuntimeError):
@@ -89,9 +91,15 @@ class PostgresStorage:
         attempt_id: str | None = None,
     ) -> ObservationResult:
         """Atomically record an observation, updating current state and snapshots."""
+        if status == "collected" and not content_hash:
+            raise ValueError("content_hash is required when status is 'collected'")
+        if status in ("deleted", "dead", "temporarily_unavailable") and content_hash is not None:
+            raise ValueError(f"content_hash must be None when status is '{status}'")
+
         if observed_at.tzinfo is None:
             observed_at = observed_at.replace(tzinfo=timezone.utc)
         attempt_key = attempt_id or str(uuid.uuid4())
+        dialect_name = self.engine.dialect.name
 
         with self._session_factory() as session, session.begin():
             existing_obs = session.scalar(
@@ -107,25 +115,33 @@ class PostgresStorage:
                     snapshot_id=None,
                 )
 
-            newly_created = False
-            try:
-                with session.begin_nested():
-                    new_item = SourceItemRecord(
-                        source=source,
-                        item_id=item_id,
-                        first_seen_at=observed_at,
-                        last_seen_at=observed_at,
-                        last_changed_at=None,
-                        latest_raw_payload_hash=raw_payload_hash,
-                        latest_content_hash=None,
-                        latest_snapshot_id=None,
-                        current_status=status,
-                    )
-                    session.add(new_item)
-                    session.flush()
-                    newly_created = True
-            except IntegrityError:
-                newly_created = False
+            item_values = {
+                "source": source,
+                "item_id": item_id,
+                "first_seen_at": observed_at,
+                "last_seen_at": observed_at,
+                "last_changed_at": None,
+                "latest_raw_payload_hash": raw_payload_hash,
+                "latest_content_hash": None,
+                "latest_snapshot_id": None,
+                "current_status": status,
+            }
+            if dialect_name == "postgresql":
+                item_stmt = (
+                    postgresql.insert(SourceItemRecord)
+                    .values(**item_values)
+                    .on_conflict_do_nothing(constraint="uq_source_items_source_item_id")
+                    .returning(SourceItemRecord.id)
+                )
+            else:
+                item_stmt = (
+                    sqlite.insert(SourceItemRecord)
+                    .values(**item_values)
+                    .on_conflict_do_nothing(index_elements=["source", "item_id"])
+                    .returning(SourceItemRecord.id)
+                )
+            item_insert_res = session.execute(item_stmt)
+            newly_created = item_insert_res.scalar_one_or_none() is not None
 
             item = session.scalar(
                 select(SourceItemRecord)
@@ -135,7 +151,8 @@ class PostgresStorage:
                 )
                 .with_for_update()
             )
-            assert item is not None
+            if item is None:
+                raise StorageError(f"Failed to lock source_items row for ({source}, {item_id})")
 
             # Re-check idempotency after acquiring row lock
             existing_obs_after_lock = session.scalar(
@@ -157,18 +174,25 @@ class PostgresStorage:
                 else item.last_seen_at
             )
             if not newly_created and observed_at <= last_seen:
-                obs = SourceObservationRecord(
-                    source_item_id=item.id,
-                    snapshot_id=None,
-                    attempt_id=attempt_key,
-                    observed_at=observed_at,
-                    raw_payload_hash=raw_payload_hash,
-                    content_hash=content_hash,
-                    observed_status=status,
-                    is_stale=True,
-                    raw_payload=raw_payload,
-                )
-                session.add(obs)
+                obs_values = {
+                    "source_item_id": item.id,
+                    "snapshot_id": None,
+                    "attempt_id": attempt_key,
+                    "observed_at": observed_at,
+                    "raw_payload_hash": raw_payload_hash,
+                    "content_hash": content_hash,
+                    "observed_status": status,
+                    "is_stale": True,
+                    "raw_payload": raw_payload,
+                }
+                if not self._insert_observation_idempotent(session, dialect_name, obs_values):
+                    session.rollback()
+                    return ObservationResult(
+                        created_snapshot=False,
+                        is_stale=False,
+                        idempotent_replay=True,
+                        snapshot_id=None,
+                    )
                 return ObservationResult(
                     created_snapshot=False,
                     is_stale=True,
@@ -180,7 +204,6 @@ class PostgresStorage:
             snapshot_id: int | None = None
 
             if status == "collected":
-                assert content_hash is not None
                 if item.latest_content_hash is None or item.latest_content_hash != content_hash:
                     snapshot = SourceSnapshotRecord(
                         source_item_id=item.id,
@@ -203,18 +226,25 @@ class PostgresStorage:
             item.latest_raw_payload_hash = raw_payload_hash
             item.current_status = status
 
-            obs = SourceObservationRecord(
-                source_item_id=item.id,
-                snapshot_id=snapshot_id,
-                attempt_id=attempt_key,
-                observed_at=observed_at,
-                raw_payload_hash=raw_payload_hash,
-                content_hash=content_hash,
-                observed_status=status,
-                is_stale=False,
-                raw_payload=None,
-            )
-            session.add(obs)
+            obs_values = {
+                "source_item_id": item.id,
+                "snapshot_id": snapshot_id,
+                "attempt_id": attempt_key,
+                "observed_at": observed_at,
+                "raw_payload_hash": raw_payload_hash,
+                "content_hash": content_hash,
+                "observed_status": status,
+                "is_stale": False,
+                "raw_payload": None,
+            }
+            if not self._insert_observation_idempotent(session, dialect_name, obs_values):
+                session.rollback()
+                return ObservationResult(
+                    created_snapshot=False,
+                    is_stale=False,
+                    idempotent_replay=True,
+                    snapshot_id=None,
+                )
 
             return ObservationResult(
                 created_snapshot=created_snapshot,
@@ -223,6 +253,30 @@ class PostgresStorage:
                 snapshot_id=snapshot_id,
             )
 
+    @staticmethod
+    def _insert_observation_idempotent(
+        session: Any,
+        dialect_name: str,
+        obs_values: dict[str, Any],
+    ) -> bool:
+        """Insert observation row; return False only on duplicate attempt_id conflict."""
+        if dialect_name == "postgresql":
+            stmt = (
+                postgresql.insert(SourceObservationRecord)
+                .values(**obs_values)
+                .on_conflict_do_nothing(constraint="uq_source_observations_attempt_id")
+                .returning(SourceObservationRecord.id)
+            )
+        else:
+            stmt = (
+                sqlite.insert(SourceObservationRecord)
+                .values(**obs_values)
+                .on_conflict_do_nothing(index_elements=["attempt_id"])
+                .returning(SourceObservationRecord.id)
+            )
+        res = session.execute(stmt)
+        return res.scalar_one_or_none() is not None
+
     def save_item(
         self,
         source: str,
@@ -230,17 +284,23 @@ class PostgresStorage:
         raw_payload: str,
         status: str,
         fetched_at: datetime | None = None,
+        content_hash: str | None = None,
     ) -> bool:
-        """Convenience wrapper around ``record_observation`` for simple callers."""
+        """Convenience wrapper around ``record_observation`` with consistent hashing."""
         ts = fetched_at or datetime.now(timezone.utc)
         raw_hash = compute_raw_hash(raw_payload)
-        content_hash = raw_hash if status == "collected" else None
+        resolved_content_hash = content_hash
+        if status == "collected" and resolved_content_hash is None:
+            parsed = json.loads(raw_payload)
+            if not isinstance(parsed, dict):
+                raise ValueError("raw_payload must be a JSON object when status is 'collected'")
+            resolved_content_hash = compute_hn_content_hash(parsed)
         result = self.record_observation(
             source=source,
             item_id=item_id,
             raw_payload=raw_payload,
             raw_payload_hash=raw_hash,
-            content_hash=content_hash,
+            content_hash=resolved_content_hash,
             status=status,
             observed_at=ts,
         )

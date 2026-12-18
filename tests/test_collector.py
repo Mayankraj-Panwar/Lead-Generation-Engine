@@ -572,7 +572,7 @@ def test_storage_transitions_and_permanent_immutability(tmp_path: Path) -> None:
         assert storage.get_item(source, 3)["status"] == "dead"
 
         # Substantive change creates a new snapshot without mutating the first
-        assert storage.save_item(source, 1, '{"id":1,"mutated":true}', "collected") is True
+        assert storage.save_item(source, 1, '{"id":1,"title":"Updated"}', "collected") is True
         assert storage.count_snapshots(source, 1) == 2
         assert storage.count_observations(source, 1) == 3
 

@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from hn_collector.collector import DEFAULT_BASE_URL, HNCollector
 from hn_collector.db import (
@@ -306,3 +307,94 @@ class TestPostgresSnapshots:
                 assert pg_storage.count_observations(collector.source, 7001) == 3
 
         asyncio.run(run())
+
+    def test_concurrent_duplicate_attempt_id_across_different_items(
+        self, pg_storage: PostgresStorage
+    ) -> None:
+        t0 = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc)
+        p1 = '{"id":51,"title":"Item 51"}'
+        p2 = '{"id":52,"title":"Item 52"}'
+        c1 = compute_hn_content_hash({"id": 51, "title": "Item 51"})
+        c2 = compute_hn_content_hash({"id": 52, "title": "Item 52"})
+
+        barrier = threading.Barrier(2)
+        results = []
+
+        def worker(item_id: int, payload: str, c_hash: str) -> None:
+            barrier.wait()
+            res = pg_storage.record_observation(
+                source="hn",
+                item_id=item_id,
+                raw_payload=payload,
+                raw_payload_hash=compute_raw_hash(payload),
+                content_hash=c_hash,
+                status="collected",
+                observed_at=t0,
+                attempt_id="shared-attempt-id",
+            )
+            results.append(res)
+
+        th1 = threading.Thread(target=worker, args=(51, p1, c1))
+        th2 = threading.Thread(target=worker, args=(52, p2, c2))
+        th1.start()
+        th2.start()
+        th1.join()
+        th2.join()
+
+        assert len(results) == 2
+        assert sum(1 for r in results if not r.idempotent_replay) == 1
+        assert sum(1 for r in results if r.idempotent_replay) == 1
+        total_obs = pg_storage.count_observations("hn", 51) + pg_storage.count_observations("hn", 52)
+        assert total_obs == 1
+        # Verify storage/sessions remain usable afterward
+        assert pg_storage.count_items("hn") >= 1
+
+    def test_unrelated_integrity_error_is_not_swallowed(
+        self, pg_storage: PostgresStorage
+    ) -> None:
+        t0 = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc)
+        with pytest.raises(IntegrityError):
+            pg_storage.record_observation(
+                source=None,  # type: ignore[arg-type]
+                item_id=60,
+                raw_payload='{"id":60}',
+                raw_payload_hash=compute_raw_hash('{"id":60}'),
+                content_hash=compute_hn_content_hash({"id": 60}),
+                status="collected",
+                observed_at=t0,
+                attempt_id="bad-source",
+            )
+
+    def test_input_integrity_validation(self, pg_storage: PostgresStorage) -> None:
+        t0 = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc)
+        with pytest.raises(ValueError, match="content_hash is required"):
+            pg_storage.record_observation(
+                source="hn",
+                item_id=61,
+                raw_payload='{"id":61}',
+                raw_payload_hash=compute_raw_hash('{"id":61}'),
+                content_hash=None,
+                status="collected",
+                observed_at=t0,
+            )
+        with pytest.raises(ValueError, match="content_hash must be None"):
+            pg_storage.record_observation(
+                source="hn",
+                item_id=62,
+                raw_payload='{"id":62,"deleted":true}',
+                raw_payload_hash=compute_raw_hash('{"id":62,"deleted":true}'),
+                content_hash="abc",
+                status="deleted",
+                observed_at=t0,
+            )
+
+    def test_save_item_uses_substantive_content_hash(
+        self, pg_storage: PostgresStorage
+    ) -> None:
+        p1 = '{"id":70,"title":"Same","score":1}'
+        p2 = '{"id":70,"title":"Same","score":99}'
+        assert pg_storage.save_item("hn", 70, p1, "collected") is True
+        assert pg_storage.save_item("hn", 70, p2, "collected") is True
+        item = pg_storage.get_item("hn", 70)
+        assert item["latest_content_hash"] != item["latest_raw_payload_hash"]
+        assert pg_storage.count_snapshots("hn", 70) == 1
