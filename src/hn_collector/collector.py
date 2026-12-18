@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
@@ -44,19 +45,22 @@ class HNCollector:
         max_requests_per_second: float | None = None,
         client: httpx.AsyncClient | None = None,
         sleep_func: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock_func: Callable[[], float] = time.monotonic,
     ) -> None:
         if max_stories < 0:
             raise ValueError("max_stories must be >= 0")
         if max_concurrency < 1:
             raise ValueError("max_concurrency must be >= 1")
-        if timeout <= 0:
-            raise ValueError("timeout must be > 0")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be finite and > 0")
         if max_retries < 0:
             raise ValueError("max_retries must be >= 0")
-        if base_backoff < 0:
-            raise ValueError("base_backoff must be >= 0")
-        if max_requests_per_second is not None and max_requests_per_second <= 0:
-            raise ValueError("max_requests_per_second must be > 0")
+        if not math.isfinite(base_backoff) or base_backoff < 0:
+            raise ValueError("base_backoff must be finite and >= 0")
+        if max_requests_per_second is not None and (
+            not math.isfinite(max_requests_per_second) or max_requests_per_second <= 0
+        ):
+            raise ValueError("max_requests_per_second must be finite and > 0")
         if not base_url.endswith("/"):
             base_url = f"{base_url}/"
         self.storage = storage
@@ -70,6 +74,7 @@ class HNCollector:
         self.max_requests_per_second = max_requests_per_second
         self._external_client = client
         self._sleep = sleep_func
+        self._clock = clock_func
         self._rate_lock = asyncio.Lock()
         self._last_request_at: float | None = None
 
@@ -161,12 +166,12 @@ class HNCollector:
             return
         min_interval = 1.0 / self.max_requests_per_second
         async with self._rate_lock:
-            now = time.monotonic()
+            now = self._clock()
             if self._last_request_at is not None:
                 elapsed = now - self._last_request_at
                 if elapsed < min_interval:
                     await self._sleep(min_interval - elapsed)
-                    now = time.monotonic()
+                    now = self._clock()
             self._last_request_at = now
 
     @staticmethod

@@ -425,7 +425,17 @@ def test_config_validation(tmp_path: Path) -> None:
         with pytest.raises(ValueError):
             HNCollector(storage, max_retries=-1)
         with pytest.raises(ValueError):
+            HNCollector(storage, base_backoff=-0.1)
+        with pytest.raises(ValueError):
             HNCollector(storage, max_requests_per_second=0)
+
+        for bad_float in (float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError):
+                HNCollector(storage, timeout=bad_float)
+            with pytest.raises(ValueError):
+                HNCollector(storage, base_backoff=bad_float)
+            with pytest.raises(ValueError):
+                HNCollector(storage, max_requests_per_second=bad_float)
 
 
 def test_http_429_retry_after_http_date(tmp_path: Path) -> None:
@@ -474,17 +484,29 @@ def test_http_429_retry_after_http_date(tmp_path: Path) -> None:
 
 
 def test_rate_limiting_enforces_interval(tmp_path: Path) -> None:
-    sleep_calls: list[float] = []
+    now = 100.0
+    request_starts: list[float] = []
+    item_1201_attempts = 0
 
-    async def record_sleep(delay: float) -> None:
-        sleep_calls.append(delay)
+    def fake_clock() -> float:
+        return now
+
+    async def fake_sleep(delay: float) -> None:
+        nonlocal now
+        now += delay
 
     async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal item_1201_attempts
+        request_starts.append(fake_clock())
         if request.url.path == "/v0/askstories.json":
             return httpx.Response(200, json=[1201, 1202])
-        if request.url.path.startswith("/v0/item/"):
-            item_id = int(request.url.path.split("/")[-1].split(".")[0])
-            return httpx.Response(200, json={"id": item_id})
+        if request.url.path == "/v0/item/1201.json":
+            item_1201_attempts += 1
+            if item_1201_attempts == 1:
+                return httpx.Response(503)
+            return httpx.Response(200, json={"id": 1201})
+        if request.url.path == "/v0/item/1202.json":
+            return httpx.Response(200, json={"id": 1202})
         return httpx.Response(404)
 
     db_path = tmp_path / "ratelimit.db"
@@ -495,16 +517,53 @@ def test_rate_limiting_enforces_interval(tmp_path: Path) -> None:
                 collector = HNCollector(
                     storage,
                     max_stories=2,
-                    max_concurrency=1,
+                    max_concurrency=2,
+                    max_retries=1,
+                    base_backoff=0.1,
                     max_requests_per_second=2.0,
                     client=client,
-                    sleep_func=record_sleep,
+                    sleep_func=fake_sleep,
+                    clock_func=fake_clock,
                 )
                 summary = await collector.collect()
                 assert summary.items_stored == 2
-                assert len(sleep_calls) >= 2
+                # 1 discovery + 2 attempts for 1201 + 1 attempt for 1202 = 4 requests
+                assert len(request_starts) == 4
+                min_interval = 0.5
+                for prev, curr in zip(request_starts, request_starts[1:]):
+                    assert curr - prev >= min_interval - 1e-9
 
     asyncio.run(run())
+
+
+def test_storage_transitions_and_permanent_immutability(tmp_path: Path) -> None:
+    db_path = tmp_path / "transitions.db"
+    with SQLiteStorage(db_path) as storage:
+        source = "hacker_news_ask"
+
+        # temporarily_unavailable -> collected
+        assert storage.save_item(source, 1, "null", "temporarily_unavailable") is True
+        assert storage.save_item(source, 1, '{"id":1}', "collected") is True
+        assert storage.get_item(source, 1)["status"] == "collected"
+        assert storage.get_item(source, 1)["raw_payload"] == '{"id":1}'
+
+        # temporarily_unavailable -> deleted
+        assert storage.save_item(source, 2, "null", "temporarily_unavailable") is True
+        assert storage.save_item(source, 2, '{"id":2,"deleted":true}', "deleted") is True
+        assert storage.get_item(source, 2)["status"] == "deleted"
+
+        # temporarily_unavailable -> dead
+        assert storage.save_item(source, 3, "null", "temporarily_unavailable") is True
+        assert storage.save_item(source, 3, '{"id":3,"dead":true}', "dead") is True
+        assert storage.get_item(source, 3)["status"] == "dead"
+
+        # Permanent records must not be overwritten
+        assert storage.save_item(source, 1, '{"id":1,"mutated":true}', "collected") is False
+        assert storage.save_item(source, 2, '{"id":2,"mutated":true}', "collected") is False
+        assert storage.save_item(source, 3, '{"id":3,"mutated":true}', "collected") is False
+        assert storage.get_item(source, 1)["raw_payload"] == '{"id":1}'
+        assert storage.get_item(source, 2)["status"] == "deleted"
+        assert storage.get_item(source, 3)["status"] == "dead"
 
 
 def test_cli_exit_code_on_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
