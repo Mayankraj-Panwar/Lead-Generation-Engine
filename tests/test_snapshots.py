@@ -503,3 +503,57 @@ class TestPostgresSnapshots:
         assert r2_replay.snapshot_id == r1.snapshot_id
         assert r2_replay.is_stale is False
         assert pg_storage.count_observations("hn", 80) == 2
+
+    def test_equal_timestamp_treated_as_stale_preserving_authoritative_state(
+        self, pg_storage: PostgresStorage
+    ) -> None:
+        t0 = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+        p_first = '{"id":81,"title":"First"}'
+        p_tie = '{"id":81,"title":"Tie"}'
+
+        r_first = pg_storage.record_observation(
+            source="hn",
+            item_id=81,
+            raw_payload=p_first,
+            raw_payload_hash=compute_raw_hash(p_first),
+            content_hash=compute_hn_content_hash({"id": 81, "title": "First"}),
+            status="collected",
+            observed_at=t0,
+            attempt_id="tie-1",
+        )
+        assert r_first.is_stale is False
+        assert r_first.created_snapshot is True
+
+        # Exact same timestamp -> deterministically treated as stale, does not overwrite
+        r_tie = pg_storage.record_observation(
+            source="hn",
+            item_id=81,
+            raw_payload=p_tie,
+            raw_payload_hash=compute_raw_hash(p_tie),
+            content_hash=compute_hn_content_hash({"id": 81, "title": "Tie"}),
+            status="collected",
+            observed_at=t0,
+            attempt_id="tie-2",
+        )
+        assert r_tie.is_stale is True
+        assert r_tie.created_snapshot is False
+        assert pg_storage.get_item("hn", 81)["raw_payload"] == p_first
+        assert pg_storage.count_snapshots("hn", 81) == 1
+        assert pg_storage.count_observations("hn", 81) == 2
+
+        # Strictly newer timestamp -> updates authoritative state and creates snapshot
+        p_newer = '{"id":81,"title":"Newer"}'
+        r_newer = pg_storage.record_observation(
+            source="hn",
+            item_id=81,
+            raw_payload=p_newer,
+            raw_payload_hash=compute_raw_hash(p_newer),
+            content_hash=compute_hn_content_hash({"id": 81, "title": "Newer"}),
+            status="collected",
+            observed_at=t0 + timedelta(microseconds=1),
+            attempt_id="tie-3",
+        )
+        assert r_newer.is_stale is False
+        assert r_newer.created_snapshot is True
+        assert pg_storage.get_item("hn", 81)["raw_payload"] == p_newer
+        assert pg_storage.count_snapshots("hn", 81) == 2

@@ -71,6 +71,42 @@ class CollectionRunRecord(Base):
     skipped_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     failed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    discovery_completed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    lease_owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_token: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class CollectionRunItemRecord(Base):
+    """Durable per-item checkpoint within a collection run."""
+
+    __tablename__ = "collection_run_items"
+    __table_args__ = (
+        UniqueConstraint("run_id", "item_id", name="uq_collection_run_items_run_item"),
+        Index("ix_collection_run_items_run_status", "run_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer(), "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    run_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("collection_runs.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    item_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    active_attempt_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    fetched: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_snapshot: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    unchanged: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    last_error_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class SourceItemRecord(Base):
@@ -166,6 +202,7 @@ class SourceObservationRecord(Base):
     content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     observed_status: Mapped[str] = mapped_column(String(32), nullable=False)
     is_stale: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_snapshot: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     raw_payload: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 

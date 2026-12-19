@@ -19,7 +19,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from hn_collector.hashing import compute_hn_content_hash, compute_raw_hash
 from hn_collector.models import CollectionSummary, HNItem
-from hn_collector.storage import PostgresStorage, StorageError
+from hn_collector.storage import PostgresStorage, RunOwnershipError, StorageError
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,8 @@ class HNCollector:
         max_retries: int = 3,
         base_backoff: float = 0.5,
         max_requests_per_second: float | None = None,
+        lease_seconds: float = 60.0,
+        lease_renew_interval: float = 20.0,
         client: httpx.AsyncClient | None = None,
         sleep_func: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock_func: Callable[[], float] = time.monotonic,
@@ -77,6 +79,8 @@ class HNCollector:
         self.max_retries = max_retries
         self.base_backoff = base_backoff
         self.max_requests_per_second = max_requests_per_second
+        self.lease_seconds = lease_seconds
+        self.lease_renew_interval = lease_renew_interval
         self._external_client = client
         self._sleep = sleep_func
         self._clock = clock_func
@@ -239,15 +243,32 @@ class HNCollector:
         *,
         run_id: int | None = None,
         run_stats: dict[str, Any] | None = None,
+        lease_token: int | None = None,
     ) -> None:
         async with semaphore:
             async with lock:
                 summary.items_attempted += 1
 
+            attempt_id = (
+                self.storage.claim_checkpoint(run_id, item_id, lease_token=lease_token)
+                if run_id is not None
+                else str(uuid.uuid4())
+            )
+
             try:
                 existing_status = self.storage.get_item_status(self.source, item_id)
+            except RunOwnershipError:
+                raise
             except (SQLAlchemyError, StorageError) as exc:
                 logger.error("Database error checking status for item %d: %s", item_id, exc)
+                if run_id is not None:
+                    self.storage.complete_checkpoint(
+                        run_id,
+                        item_id,
+                        status="failed",
+                        last_error_category="database",
+                        last_error_summary=type(exc).__name__,
+                    )
                 async with lock:
                     summary.request_failures += 1
                     if run_stats is not None:
@@ -256,13 +277,11 @@ class HNCollector:
                         )
                 return
             if existing_status in TERMINAL_STATUSES:
+                if run_id is not None:
+                    self.storage.complete_checkpoint(run_id, item_id, status="skipped")
                 async with lock:
                     summary.existing_skipped += 1
-                    if run_stats is not None:
-                        run_stats["skipped_count"] += 1
                 return
-
-            attempt_id = str(uuid.uuid4())
             try:
                 parsed, raw_text, observed_at = await self._request_json(
                     client, f"item/{item_id}.json"
@@ -270,6 +289,14 @@ class HNCollector:
             except (httpx.HTTPError, NonRetryableError) as exc:
                 logger.error("Request failed for item %d: %s", item_id, exc)
                 category = self._classify_request_error(exc)
+                if run_id is not None:
+                    self.storage.complete_checkpoint(
+                        run_id,
+                        item_id,
+                        status="failed",
+                        last_error_category=category,
+                        last_error_summary=type(exc).__name__,
+                    )
                 async with lock:
                     summary.request_failures += 1
                     if run_stats is not None:
@@ -292,11 +319,14 @@ class HNCollector:
                         observed_at=observed_at,
                         attempt_id=attempt_id,
                         run_id=run_id,
+                        lease_token=lease_token,
                     )
+                    if run_id is not None:
+                        self.storage.complete_checkpoint(
+                            run_id, item_id, status="succeeded", fetched=True
+                        )
                     async with lock:
                         summary.unavailable_items += 1
-                        if run_stats is not None:
-                            run_stats["fetched_count"] += 1
                     return
 
                 if not isinstance(parsed, dict):
@@ -305,6 +335,14 @@ class HNCollector:
                         item_id,
                         type(parsed).__name__,
                     )
+                    if run_id is not None:
+                        self.storage.complete_checkpoint(
+                            run_id,
+                            item_id,
+                            status="failed",
+                            last_error_category="invalid_response",
+                            last_error_summary="UnexpectedItemShape",
+                        )
                     async with lock:
                         summary.validation_failures += 1
                         if run_stats is not None:
@@ -317,6 +355,14 @@ class HNCollector:
                     item = HNItem.model_validate(parsed)
                 except ValidationError as exc:
                     logger.error("Validation failed for item %d: %s", item_id, exc)
+                    if run_id is not None:
+                        self.storage.complete_checkpoint(
+                            run_id,
+                            item_id,
+                            status="failed",
+                            last_error_category="validation",
+                            last_error_summary="ValidationError",
+                        )
                     async with lock:
                         summary.validation_failures += 1
                         if run_stats is not None:
@@ -331,6 +377,14 @@ class HNCollector:
                         item_id,
                         item.id,
                     )
+                    if run_id is not None:
+                        self.storage.complete_checkpoint(
+                            run_id,
+                            item_id,
+                            status="failed",
+                            last_error_category="validation",
+                            last_error_summary="MismatchedItemId",
+                        )
                     async with lock:
                         summary.validation_failures += 1
                         if run_stats is not None:
@@ -351,11 +405,18 @@ class HNCollector:
                         observed_at=observed_at,
                         attempt_id=attempt_id,
                         run_id=run_id,
+                        lease_token=lease_token,
                     )
+                    if run_id is not None:
+                        self.storage.complete_checkpoint(
+                            run_id,
+                            item_id,
+                            status="skipped",
+                            fetched=True,
+                            lease_token=lease_token,
+                        )
                     async with lock:
                         summary.unavailable_items += 1
-                        if run_stats is not None:
-                            run_stats["fetched_count"] += 1
                     return
 
                 content_hash = compute_hn_content_hash(parsed)
@@ -369,8 +430,23 @@ class HNCollector:
                     observed_at=observed_at,
                     attempt_id=attempt_id,
                     run_id=run_id,
+                    lease_token=lease_token,
                 )
+                if run_id is not None:
+                    self.storage.complete_checkpoint(
+                        run_id,
+                        item_id,
+                        status="succeeded",
+                        fetched=True,
+                        created_snapshot=result.created_snapshot,
+                        unchanged=(not result.created_snapshot and not result.is_stale),
+                        lease_token=lease_token,
+                    )
+            except RunOwnershipError:
+                raise
             except (SQLAlchemyError, StorageError) as exc:
+                # Preserve checkpoint as in_progress with its active_attempt_id
+                # so recovery can safely replay or retry without losing state.
                 logger.error("Database error persisting item %d: %s", item_id, exc)
                 async with lock:
                     summary.request_failures += 1
@@ -380,31 +456,66 @@ class HNCollector:
                         )
                 return
             async with lock:
-                if run_stats is not None:
-                    run_stats["fetched_count"] += 1
                 if result.created_snapshot:
                     summary.items_stored += 1
                 else:
                     summary.existing_skipped += 1
-                    if run_stats is not None and not result.is_stale and not result.idempotent_replay:
-                        run_stats["unchanged_count"] += 1
 
-    async def collect(self) -> CollectionSummary:
-        """Run a full Ask HN discovery and item collection cycle."""
+    async def collect(self, *, resume_run_id: int | None = None) -> CollectionSummary:
+        """Run a full Ask HN discovery and item collection cycle, or resume an interrupted run."""
         summary = CollectionSummary()
         semaphore = asyncio.Semaphore(self.max_concurrency)
         lock = asyncio.Lock()
-        run_id = self.storage.create_run(self.source)
+
+        if resume_run_id is not None:
+            existing_run = self.storage.get_run(resume_run_id)
+            if existing_run is None:
+                raise ValueError(f"Collection run {resume_run_id} does not exist")
+            if existing_run["source"] != self.source:
+                raise ValueError(
+                    f"Collection run {resume_run_id} belongs to source "
+                    f"{existing_run['source']!r}, expected {self.source!r}"
+                )
+            if existing_run["status"] != "running":
+                raise ValueError(
+                    f"Collection run {resume_run_id} has status "
+                    f"{existing_run['status']!r} and cannot be resumed"
+                )
+            run_id = resume_run_id
+            discovery_done = bool(existing_run.get("discovery_completed", False))
+        else:
+            run_id = self.storage.create_run(self.source)
+            discovery_done = False
+
+        owner_id = str(uuid.uuid4())
+        lease_token = self.storage.acquire_run_lease(
+            run_id, owner_id, lease_seconds=self.lease_seconds
+        )
+
         run_stats: dict[str, Any] = {
-            "fetched_count": 0,
-            "unchanged_count": 0,
-            "skipped_count": 0,
             "discovery_failed": False,
             "failure_categories": {},
             "unexpected_error": None,
+            "ownership_lost": False,
         }
 
-        try:
+        async def _lease_renewal_loop(work_task: asyncio.Task[CollectionSummary]) -> None:
+            while True:
+                await asyncio.sleep(self.lease_renew_interval)
+                try:
+                    self.storage.renew_run_lease(
+                        run_id,
+                        owner_id,
+                        lease_token,
+                        lease_seconds=self.lease_seconds,
+                    )
+                except RunOwnershipError as exc:
+                    logger.error("Lost lease ownership for run %d: %s", run_id, exc)
+                    run_stats["ownership_lost"] = True
+                    work_task.cancel()
+                    return
+
+        async def _execute_work() -> CollectionSummary:
             if self._external_client is not None:
                 return await self._run_with_client(
                     self._external_client,
@@ -413,8 +524,9 @@ class HNCollector:
                     summary,
                     run_id=run_id,
                     run_stats=run_stats,
+                    resume=discovery_done,
+                    lease_token=lease_token,
                 )
-
             async with self._build_client() as client:
                 return await self._run_with_client(
                     client,
@@ -423,51 +535,71 @@ class HNCollector:
                     summary,
                     run_id=run_id,
                     run_stats=run_stats,
+                    resume=discovery_done,
+                    lease_token=lease_token,
                 )
+
+        work_task = asyncio.create_task(_execute_work())
+        renewal_task = asyncio.create_task(_lease_renewal_loop(work_task))
+
+        try:
+            return await work_task
         except asyncio.CancelledError:
+            if run_stats["ownership_lost"]:
+                raise RunOwnershipError(f"Lost lease ownership for run {run_id}")
             run_stats["unexpected_error"] = "cancelled: CancelledError"
+            raise
+        except RunOwnershipError:
+            run_stats["ownership_lost"] = True
             raise
         except Exception as exc:
             run_stats["unexpected_error"] = f"unexpected: {type(exc).__name__}"
             raise
         finally:
-            failed_count = (
-                summary.request_failures
-                + summary.validation_failures
-                + (1 if run_stats["unexpected_error"] is not None else 0)
-            )
-            if run_stats["unexpected_error"] is not None or run_stats["discovery_failed"]:
-                final_status = "failed"
-            elif failed_count > 0:
-                final_status = "completed_with_errors"
-            else:
-                final_status = "completed"
+            renewal_task.cancel()
+            await asyncio.gather(renewal_task, return_exceptions=True)
 
-            parts: list[str] = []
-            if run_stats["unexpected_error"]:
-                parts.append(run_stats["unexpected_error"])
-            for cat, count in sorted(run_stats["failure_categories"].items()):
-                parts.append(f"{cat}={count}")
-            error_summary = "; ".join(parts) if parts else None
+            if not run_stats["ownership_lost"]:
+                try:
+                    run_level_failures = (
+                        1
+                        if (run_stats["unexpected_error"] is not None or run_stats["discovery_failed"])
+                        else 0
+                    )
+                    min_failed = (
+                        summary.request_failures
+                        + summary.validation_failures
+                        + (1 if run_stats["unexpected_error"] is not None else 0)
+                    )
+                    parts: list[str] = []
+                    if run_stats["unexpected_error"]:
+                        parts.append(run_stats["unexpected_error"])
+                    for cat, count in sorted(run_stats["failure_categories"].items()):
+                        parts.append(f"{cat}={count}")
+                    error_summary = "; ".join(parts) if parts else None
 
+                    self.storage.finalize_run_if_complete(
+                        run_id,
+                        lease_token=lease_token,
+                        run_level_failures=run_level_failures,
+                        min_failed_count=min_failed,
+                        discovery_failed=run_stats["discovery_failed"],
+                        unexpected_error=(run_stats["unexpected_error"] is not None),
+                        error_summary=error_summary,
+                    )
+                except Exception as finalize_exc:
+                    logger.exception(
+                        "Failed to finalize collection run %d: %s",
+                        run_id,
+                        type(finalize_exc).__name__,
+                    )
             try:
-                self.storage.finalize_run(
-                    run_id,
-                    status=final_status,
-                    discovered_count=summary.ids_discovered,
-                    attempted_count=summary.items_attempted,
-                    fetched_count=run_stats["fetched_count"],
-                    new_snapshots_count=summary.items_stored,
-                    unchanged_count=run_stats["unchanged_count"],
-                    skipped_count=run_stats["skipped_count"],
-                    failed_count=failed_count,
-                    error_summary=error_summary,
-                )
-            except Exception as finalize_exc:
+                self.storage.release_run_lease(run_id, lease_token)
+            except Exception as release_exc:
                 logger.exception(
-                    "Failed to finalize collection run %d: %s",
+                    "Failed to release lease for run %d: %s",
                     run_id,
-                    type(finalize_exc).__name__,
+                    type(release_exc).__name__,
                 )
 
     async def _run_with_client(
@@ -479,21 +611,30 @@ class HNCollector:
         *,
         run_id: int | None = None,
         run_stats: dict[str, Any] | None = None,
+        resume: bool = False,
+        lease_token: int | None = None,
     ) -> CollectionSummary:
-        try:
-            story_ids = await self.discover_story_ids(client)
-        except (httpx.HTTPError, NonRetryableError) as exc:
-            logger.error("Story discovery failed: %s", exc)
-            summary.request_failures += 1
-            if run_stats is not None:
-                run_stats["discovery_failed"] = True
-                cat = self._classify_request_error(exc)
-                run_stats["failure_categories"][cat] = (
-                    run_stats["failure_categories"].get(cat, 0) + 1
-                )
-            return summary
+        if resume and run_id is not None:
+            story_ids = self.storage.get_resumable_checkpoints(run_id)
+            summary.ids_discovered = len(story_ids)
+        else:
+            try:
+                story_ids = await self.discover_story_ids(client)
+            except (httpx.HTTPError, NonRetryableError) as exc:
+                logger.error("Story discovery failed: %s", exc)
+                summary.request_failures += 1
+                if run_stats is not None:
+                    run_stats["discovery_failed"] = True
+                    cat = self._classify_request_error(exc)
+                    run_stats["failure_categories"][cat] = (
+                        run_stats["failure_categories"].get(cat, 0) + 1
+                    )
+                return summary
 
-        summary.ids_discovered = len(story_ids)
+            summary.ids_discovered = len(story_ids)
+            if run_id is not None:
+                self.storage.save_run_checkpoints(run_id, story_ids, lease_token=lease_token)
+
         if not story_ids:
             return summary
 
@@ -507,6 +648,7 @@ class HNCollector:
                     lock,
                     run_id=run_id,
                     run_stats=run_stats,
+                    lease_token=lease_token,
                 )
             )
             for item_id in story_ids

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import func, select, text
@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
 from hn_collector.db import (
+    CollectionRunItemRecord,
     CollectionRunRecord,
     SourceItemRecord,
     SourceObservationRecord,
@@ -33,6 +34,10 @@ class StorageError(RuntimeError):
 
 class DatabaseUnavailableError(StorageError):
     """Raised when PostgreSQL is unreachable or misconfigured."""
+
+
+class RunOwnershipError(StorageError):
+    """Raised when a run lease cannot be acquired or fencing token is stale."""
 
 
 @dataclass(frozen=True)
@@ -205,7 +210,433 @@ class PostgresStorage:
                 "skipped_count": run.skipped_count,
                 "failed_count": run.failed_count,
                 "error_summary": run.error_summary,
+                "discovery_completed": run.discovery_completed,
+                "lease_owner": run.lease_owner,
+                "lease_expires_at": run.lease_expires_at,
+                "lease_token": run.lease_token,
             }
+
+    def acquire_run_lease(
+        self,
+        run_id: int,
+        owner_id: str,
+        *,
+        lease_seconds: float = 60.0,
+    ) -> int:
+        """Acquire or renew an exclusive lease on a ``running`` collection run."""
+        now = datetime.now(timezone.utc)
+        expires_at = now + timedelta(seconds=lease_seconds)
+        with self._session_factory() as session, session.begin():
+            run = session.scalar(
+                select(CollectionRunRecord)
+                .where(CollectionRunRecord.id == run_id)
+                .with_for_update()
+            )
+            if run is None:
+                raise StorageError(f"Collection run {run_id} does not exist")
+            if run.status != "running":
+                raise RunOwnershipError(
+                    f"Collection run {run_id} has status {run.status!r} and cannot be leased"
+                )
+            current_exp = run.lease_expires_at
+            if current_exp is not None and current_exp.tzinfo is None:
+                current_exp = current_exp.replace(tzinfo=timezone.utc)
+            if (
+                run.lease_owner is not None
+                and run.lease_owner != owner_id
+                and current_exp is not None
+                and current_exp > now
+            ):
+                raise RunOwnershipError(
+                    f"Collection run {run_id} is currently owned by {run.lease_owner!r}"
+                )
+            run.lease_token += 1
+            run.lease_owner = owner_id
+            run.lease_expires_at = expires_at
+            return run.lease_token
+
+    def renew_run_lease(
+        self,
+        run_id: int,
+        owner_id: str,
+        lease_token: int,
+        *,
+        lease_seconds: float = 60.0,
+    ) -> None:
+        """Extend an active lease while preserving ``lease_token`` and ``lease_owner``."""
+        with self._session_factory() as session, session.begin():
+            run = self._verify_run_lease(session, run_id, lease_token)
+            if run.lease_owner != owner_id:
+                raise RunOwnershipError(
+                    f"Collection run {run_id} is owned by {run.lease_owner!r}, not {owner_id!r}"
+                )
+            now = self._db_now(session)
+            run.lease_expires_at = now + timedelta(seconds=lease_seconds)
+
+    def release_run_lease(self, run_id: int, lease_token: int) -> bool:
+        """Release the lease if ``lease_token`` still matches the current owner."""
+        with self._session_factory() as session, session.begin():
+            run = session.scalar(
+                select(CollectionRunRecord)
+                .where(CollectionRunRecord.id == run_id)
+                .with_for_update()
+            )
+            if run is None or run.lease_token != lease_token:
+                return False
+            run.lease_owner = None
+            run.lease_expires_at = None
+            return True
+
+    def _db_now(self, session: Any) -> datetime:
+        """Return current UTC timestamp from PostgreSQL (or local UTC on SQLite)."""
+        if self.engine.dialect.name == "postgresql":
+            now = session.scalar(select(func.now()))
+            if now is not None:
+                return now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now
+        return datetime.now(timezone.utc)
+
+    def _verify_run_lease(
+        self,
+        session: Any,
+        run_id: int,
+        lease_token: int,
+    ) -> CollectionRunRecord:
+        """Verify run exists, is running, matches lease_token, and is unexpired."""
+        now = self._db_now(session)
+        run = session.scalar(
+            select(CollectionRunRecord)
+            .where(CollectionRunRecord.id == run_id)
+            .with_for_update()
+        )
+        if run is None:
+            raise StorageError(f"Collection run {run_id} does not exist")
+        if run.status != "running":
+            raise RunOwnershipError(
+                f"Collection run {run_id} has status {run.status!r} and is not running"
+            )
+        if run.lease_token != lease_token:
+            raise RunOwnershipError(
+                f"Stale or invalid lease_token {lease_token} for run_id={run_id}"
+            )
+        exp = run.lease_expires_at
+        if exp is not None and exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        if exp is None or exp <= now:
+            raise RunOwnershipError(
+                f"Lease expired for run_id={run_id} (lease_token={lease_token})"
+            )
+        return run
+
+    def has_unfinished_checkpoints(self, run_id: int) -> bool:
+        """Return True if any checkpoint for ``run_id`` is ``pending`` or ``in_progress``."""
+        with self._session_factory() as session:
+            row = session.scalar(
+                select(CollectionRunItemRecord.id)
+                .where(
+                    CollectionRunItemRecord.run_id == run_id,
+                    CollectionRunItemRecord.status.in_(("pending", "in_progress")),
+                )
+                .limit(1)
+            )
+            return row is not None
+
+    def save_run_checkpoints(
+        self,
+        run_id: int,
+        item_ids: list[int],
+        *,
+        lease_token: int,
+    ) -> int:
+        """Atomically persist unique discovered item IDs and mark discovery completed."""
+        unique_ids = list(dict.fromkeys(item_ids))
+        dialect_name = self.engine.dialect.name
+        inserted = 0
+        with self._session_factory() as session, session.begin():
+            run = self._verify_run_lease(session, run_id, lease_token)
+            if run.discovery_completed:
+                raise StorageError(f"Discovery already completed for run_id={run_id}")
+            now = self._db_now(session)
+            for item_id in unique_ids:
+                values = {
+                    "run_id": run_id,
+                    "item_id": item_id,
+                    "status": "pending",
+                    "attempt_count": 0,
+                    "active_attempt_id": None,
+                    "fetched": False,
+                    "created_snapshot": False,
+                    "unchanged": False,
+                    "last_error_category": None,
+                    "last_error_summary": None,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+                if dialect_name == "postgresql":
+                    stmt = (
+                        postgresql.insert(CollectionRunItemRecord)
+                        .values(**values)
+                        .on_conflict_do_nothing(constraint="uq_collection_run_items_run_item")
+                        .returning(CollectionRunItemRecord.id)
+                    )
+                else:
+                    stmt = (
+                        sqlite.insert(CollectionRunItemRecord)
+                        .values(**values)
+                        .on_conflict_do_nothing(index_elements=["run_id", "item_id"])
+                        .returning(CollectionRunItemRecord.id)
+                    )
+                res = session.execute(stmt)
+                if res.scalar_one_or_none() is not None:
+                    inserted += 1
+
+            run.discovered_count = len(unique_ids)
+            run.discovery_completed = True
+        return inserted
+
+    def get_resumable_checkpoints(self, run_id: int) -> list[int]:
+        """Return item IDs in ``pending`` or ``in_progress`` status, ordered by id."""
+        with self._session_factory() as session:
+            stmt = (
+                select(CollectionRunItemRecord.item_id)
+                .where(
+                    CollectionRunItemRecord.run_id == run_id,
+                    CollectionRunItemRecord.status.in_(("pending", "in_progress")),
+                )
+                .order_by(CollectionRunItemRecord.id.asc())
+            )
+            return [int(row) for row in session.scalars(stmt).all()]
+
+    def claim_checkpoint(
+        self,
+        run_id: int,
+        item_id: int,
+        *,
+        lease_token: int | None = None,
+    ) -> str:
+        """Mark checkpoint ``in_progress``, increment ``attempt_count``, and return ``active_attempt_id``.
+
+        Only ``pending`` or ``in_progress`` checkpoints may be claimed.
+        """
+        now = datetime.now(timezone.utc)
+        with self._session_factory() as session, session.begin():
+            if lease_token is not None:
+                run = self._verify_run_lease(session, run_id, lease_token)
+            else:
+                run = session.scalar(
+                    select(CollectionRunRecord)
+                    .where(CollectionRunRecord.id == run_id)
+                    .with_for_update()
+                )
+            if lease_token is not None:
+                run = session.scalar(
+                    select(CollectionRunRecord)
+                    .where(CollectionRunRecord.id == run_id)
+                    .with_for_update()
+                )
+                if run is None or run.lease_token != lease_token:
+                    raise RunOwnershipError(
+                        f"Stale or invalid lease_token {lease_token} for run_id={run_id}"
+                    )
+            cp = session.scalar(
+                select(CollectionRunItemRecord)
+                .where(
+                    CollectionRunItemRecord.run_id == run_id,
+                    CollectionRunItemRecord.item_id == item_id,
+                )
+                .with_for_update()
+            )
+            if cp is None:
+                raise StorageError(f"Checkpoint not found for run_id={run_id}, item_id={item_id}")
+            if cp.status not in ("pending", "in_progress"):
+                raise StorageError(
+                    f"Cannot claim terminal checkpoint (status={cp.status!r}) for "
+                    f"run_id={run_id}, item_id={item_id}"
+                )
+            cp.status = "in_progress"
+            cp.attempt_count += 1
+            if cp.active_attempt_id is None:
+                cp.active_attempt_id = str(uuid.uuid4())
+            cp.updated_at = now
+            return cp.active_attempt_id
+
+    def complete_checkpoint(
+        self,
+        run_id: int,
+        item_id: int,
+        *,
+        status: str,
+        fetched: bool = False,
+        created_snapshot: bool = False,
+        unchanged: bool = False,
+        last_error_category: str | None = None,
+        last_error_summary: str | None = None,
+        lease_token: int | None = None,
+    ) -> None:
+        """Persist terminal checkpoint outcome for an ``in_progress`` run item."""
+        if status not in ("succeeded", "skipped", "failed"):
+            raise ValueError(f"Invalid terminal checkpoint status: {status!r}")
+        if created_snapshot and unchanged:
+            raise ValueError("Checkpoint cannot have both created_snapshot=True and unchanged=True")
+        if status != "succeeded" and (created_snapshot or unchanged):
+            raise ValueError(
+                f"Checkpoint with status={status!r} cannot have created_snapshot=True or unchanged=True"
+            )
+        now = datetime.now(timezone.utc)
+        with self._session_factory() as session, session.begin():
+            if lease_token is not None:
+                run = self._verify_run_lease(session, run_id, lease_token)
+            else:
+                run = session.scalar(
+                    select(CollectionRunRecord)
+                    .where(CollectionRunRecord.id == run_id)
+                    .with_for_update()
+                )
+            if lease_token is not None:
+                run = session.scalar(
+                    select(CollectionRunRecord)
+                    .where(CollectionRunRecord.id == run_id)
+                    .with_for_update()
+                )
+                if run is None or run.lease_token != lease_token:
+                    raise RunOwnershipError(
+                        f"Stale or invalid lease_token {lease_token} for run_id={run_id}"
+                    )
+            cp = session.scalar(
+                select(CollectionRunItemRecord)
+                .where(
+                    CollectionRunItemRecord.run_id == run_id,
+                    CollectionRunItemRecord.item_id == item_id,
+                )
+                .with_for_update()
+            )
+            if cp is None:
+                raise StorageError(f"Checkpoint not found for run_id={run_id}, item_id={item_id}")
+            if cp.status != "in_progress":
+                raise StorageError(
+                    f"Cannot complete checkpoint in status {cp.status!r} (expected 'in_progress') "
+                    f"for run_id={run_id}, item_id={item_id}"
+                )
+            cp.status = status
+            cp.fetched = fetched
+            cp.created_snapshot = created_snapshot
+            cp.unchanged = unchanged
+            cp.last_error_category = last_error_category
+            cp.last_error_summary = last_error_summary
+            cp.updated_at = now
+
+    def get_checkpoint(self, run_id: int, item_id: int) -> dict[str, Any] | None:
+        """Fetch a single checkpoint record."""
+        with self._session_factory() as session:
+            cp = session.scalar(
+                select(CollectionRunItemRecord).where(
+                    CollectionRunItemRecord.run_id == run_id,
+                    CollectionRunItemRecord.item_id == item_id,
+                )
+            )
+            if cp is None:
+                return None
+            return {
+                "id": cp.id,
+                "run_id": cp.run_id,
+                "item_id": cp.item_id,
+                "status": cp.status,
+                "attempt_count": cp.attempt_count,
+                "active_attempt_id": cp.active_attempt_id,
+                "fetched": cp.fetched,
+                "created_snapshot": cp.created_snapshot,
+                "unchanged": cp.unchanged,
+                "last_error_category": cp.last_error_category,
+                "last_error_summary": cp.last_error_summary,
+                "created_at": cp.created_at,
+                "updated_at": cp.updated_at,
+            }
+
+    def compute_run_counters(self, run_id: int) -> dict[str, int]:
+        """Recalculate run counters from durable ``collection_run_items`` rows."""
+        with self._session_factory() as session:
+            rows = session.scalars(
+                select(CollectionRunItemRecord).where(
+                    CollectionRunItemRecord.run_id == run_id
+                )
+            ).all()
+            discovered_count = len(rows)
+            attempted_count = sum(1 for r in rows if r.attempt_count > 0)
+            fetched_count = sum(1 for r in rows if r.fetched)
+            new_snapshots_count = sum(1 for r in rows if r.created_snapshot)
+            unchanged_count = sum(1 for r in rows if r.unchanged)
+            skipped_count = sum(1 for r in rows if r.status == "skipped")
+            failed_count = sum(1 for r in rows if r.status == "failed")
+            return {
+                "discovered_count": discovered_count,
+                "attempted_count": attempted_count,
+                "fetched_count": fetched_count,
+                "new_snapshots_count": new_snapshots_count,
+                "unchanged_count": unchanged_count,
+                "skipped_count": skipped_count,
+                "failed_count": failed_count,
+            }
+
+    def finalize_run_if_complete(
+        self,
+        run_id: int,
+        *,
+        lease_token: int,
+        run_level_failures: int = 0,
+        min_failed_count: int = 0,
+        discovery_failed: bool = False,
+        unexpected_error: bool = False,
+        error_summary: str | None = None,
+    ) -> bool:
+        """Atomically verify no unfinished checkpoints exist and finalize the run.
+
+        Returns ``True`` if finalized, or ``False`` if ``pending``/``in_progress``
+        checkpoints remain.
+        """
+        with self._session_factory() as session, session.begin():
+            run = self._verify_run_lease(session, run_id, lease_token)
+            unfinished = session.scalar(
+                select(CollectionRunItemRecord.id)
+                .where(
+                    CollectionRunItemRecord.run_id == run_id,
+                    CollectionRunItemRecord.status.in_(("pending", "in_progress")),
+                )
+                .limit(1)
+            )
+            if unfinished is not None:
+                return False
+
+            rows = session.scalars(
+                select(CollectionRunItemRecord).where(
+                    CollectionRunItemRecord.run_id == run_id
+                )
+            ).all()
+            discovered_count = len(rows)
+            attempted_count = sum(1 for r in rows if r.attempt_count > 0)
+            fetched_count = sum(1 for r in rows if r.fetched)
+            new_snapshots_count = sum(1 for r in rows if r.created_snapshot)
+            unchanged_count = sum(1 for r in rows if r.unchanged)
+            skipped_count = sum(1 for r in rows if r.status == "skipped")
+            item_failed_count = sum(1 for r in rows if r.status == "failed")
+
+            failed_count = max(item_failed_count + run_level_failures, min_failed_count)
+            if unexpected_error or discovery_failed:
+                final_status = "failed"
+            elif failed_count > 0:
+                final_status = "completed_with_errors"
+            else:
+                final_status = "completed"
+
+            run.completed_at = self._db_now(session)
+            run.status = final_status
+            run.discovered_count = discovered_count
+            run.attempted_count = attempted_count
+            run.fetched_count = fetched_count
+            run.new_snapshots_count = new_snapshots_count
+            run.unchanged_count = unchanged_count
+            run.skipped_count = skipped_count
+            run.failed_count = failed_count
+            run.error_summary = error_summary
+            return True
 
     def record_observation(
         self,
@@ -219,8 +650,11 @@ class PostgresStorage:
         observed_at: datetime,
         attempt_id: str | None = None,
         run_id: int | None = None,
+        lease_token: int | None = None,
     ) -> ObservationResult:
         """Atomically record an observation, updating current state and snapshots."""
+        if run_id is not None and lease_token is None:
+            raise ValueError("lease_token is required when run_id is provided")
         if status == "collected" and not content_hash:
             raise ValueError("content_hash is required when status is 'collected'")
         if status in ("deleted", "dead", "temporarily_unavailable") and content_hash is not None:
@@ -232,6 +666,9 @@ class PostgresStorage:
         dialect_name = self.engine.dialect.name
 
         with self._session_factory() as session, session.begin():
+            if run_id is not None:
+                assert lease_token is not None
+                self._verify_run_lease(session, run_id, lease_token)
             existing_obs = session.scalar(
                 select(SourceObservationRecord).where(
                     SourceObservationRecord.attempt_id == attempt_key
@@ -304,6 +741,7 @@ class PostgresStorage:
                     "content_hash": content_hash,
                     "observed_status": status,
                     "is_stale": True,
+                    "created_snapshot": False,
                     "raw_payload": raw_payload,
                 }
                 if not self._insert_observation_idempotent(session, dialect_name, obs_values):
@@ -360,6 +798,7 @@ class PostgresStorage:
                 "content_hash": content_hash,
                 "observed_status": status,
                 "is_stale": False,
+                "created_snapshot": created_snapshot,
                 "raw_payload": None,
             }
             if not self._insert_observation_idempotent(session, dialect_name, obs_values):
@@ -385,7 +824,7 @@ class PostgresStorage:
     def _replay_result(existing_obs: SourceObservationRecord) -> ObservationResult:
         """Build an idempotent replay result from the original observation record."""
         return ObservationResult(
-            created_snapshot=False,
+            created_snapshot=existing_obs.created_snapshot,
             is_stale=existing_obs.is_stale,
             idempotent_replay=True,
             snapshot_id=existing_obs.snapshot_id,

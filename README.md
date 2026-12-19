@@ -50,6 +50,17 @@ Deduplication is enforced at the database level with `UNIQUE(source, item_id)` i
 - `skipped_count`: Items skipped before fetching because they are in a terminal state (`deleted`/`dead`).
 - `failed_count`: Total terminal failure events (item-level failures after retries, plus `1` for a discovery failure, fatal run-level exception, or cancellation).
 
+### Durable Checkpoints and Resuming Interrupted Runs
+
+- **Checkpoints (`collection_run_items`)**: After story discovery, all unique discovered IDs are persisted as `pending` checkpoints before item processing begins. Each item transitions `pending` → `in_progress` (with a persisted `active_attempt_id`) → `succeeded`, `skipped`, or `failed`.
+- **Why `active_attempt_id` is reused**: If a process crashes after committing an observation but before marking the checkpoint `succeeded`, resuming reuses the same `active_attempt_id` so `source_observations` idempotency prevents duplicate observations or snapshots.
+- **Request retries vs. collection recovery**: HTTPX retries handle transient network/429/5xx errors within a single item attempt; checkpoints and `--resume-run-id` recover an entire interrupted run across process restarts.
+- **Single-active-collector limitation**: Ensure the previous collector process has stopped before running `--resume-run-id <ID>`. Multiple simultaneous resume processes for the same run are not supported.
+
+```powershell
+python -m hn_collector.cli --resume-run-id 1
+```
+
 ## Errors, retries, and rate limiting
 
 Retryable failures use bounded retries with exponential backoff (`base_backoff * 2**attempt`):

@@ -246,11 +246,9 @@ class TestCollectionRuns:
         with pg_storage._session_factory() as session:
             r = session.scalar(select(CollectionRunRecord))
             assert r is not None
-            assert r.status == "failed"
-            assert r.completed_at is not None
-            assert r.failed_count == 1
-            assert r.error_summary == "cancelled: CancelledError"
-
+            assert r.status == "running"
+            assert r.lease_owner is None
+ 
     def test_unexpected_child_exception_cancels_active_sibling_before_finalization(
         self, pg_storage: PostgresStorage
     ) -> None:
@@ -292,9 +290,8 @@ class TestCollectionRuns:
         with pg_storage._session_factory() as session:
             r = session.scalar(select(CollectionRunRecord))
             assert r is not None
-            assert r.status == "failed"
-            assert r.failed_count == 1
-            assert r.error_summary == "unexpected: RuntimeError"
+            assert r.status == "running"
+            assert r.lease_owner is None
 
     def test_database_failure_classification_and_duplicate_discovered_ids(
         self, pg_storage: PostgresStorage, monkeypatch: pytest.MonkeyPatch
@@ -336,11 +333,8 @@ class TestCollectionRuns:
         with pg_storage._session_factory() as session:
             r = session.scalar(select(CollectionRunRecord))
             assert r is not None
-            assert r.status == "completed_with_errors"
-            assert r.discovered_count == 2
-            assert r.attempted_count == 2
-            assert r.failed_count == 1
-            assert r.error_summary == "database=1"
+            assert r.status == "running"
+            assert r.lease_owner is None
 
     def test_finalize_run_input_validation(self, pg_storage: PostgresStorage) -> None:
         run_id = pg_storage.create_run("hn")

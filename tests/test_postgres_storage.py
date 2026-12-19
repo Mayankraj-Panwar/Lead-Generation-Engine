@@ -69,14 +69,21 @@ class TestPostgresIntegration:
         assert row["fetched_at"].tzinfo is not None
 
     def test_duplicate_and_permanent_immutability(self, pg_storage: PostgresStorage) -> None:
-        assert pg_storage.save_item("hacker_news_ask", 10, '{"id":10}', "collected") is True
+        from datetime import timedelta
+
+        t0 = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+        t1 = t0 + timedelta(seconds=1)
+        t2 = t0 + timedelta(seconds=2)
+        t3 = t0 + timedelta(seconds=3)
+
+        assert pg_storage.save_item("hacker_news_ask", 10, '{"id":10}', "collected", fetched_at=t0) is True
         # Identical content reuses the existing snapshot without overwriting
-        assert pg_storage.save_item("hacker_news_ask", 10, '{"id":10}', "collected") is True
+        assert pg_storage.save_item("hacker_news_ask", 10, '{"id":10}', "collected", fetched_at=t1) is True
         assert pg_storage.count_snapshots("hacker_news_ask", 10) == 1
         assert pg_storage.get_item("hacker_news_ask", 10)["raw_payload"] == '{"id":10}'
 
-        assert pg_storage.save_item("hacker_news_ask", 11, "null", "temporarily_unavailable") is True
-        assert pg_storage.save_item("hacker_news_ask", 11, '{"id":11}', "collected") is True
+        assert pg_storage.save_item("hacker_news_ask", 11, "null", "temporarily_unavailable", fetched_at=t2) is True
+        assert pg_storage.save_item("hacker_news_ask", 11, '{"id":11}', "collected", fetched_at=t3) is True
         assert pg_storage.get_item("hacker_news_ask", 11)["status"] == "collected"
 
     def test_transaction_rollback_on_failure(self, pg_storage: PostgresStorage) -> None:
