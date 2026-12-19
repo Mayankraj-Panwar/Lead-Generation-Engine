@@ -55,6 +55,7 @@ class SourceMetadata(BaseModel):
     enabled: bool = True
     supports_discovery: bool = True
     supports_item_retrieval: bool = True
+    base_url: str | None = None
     max_requests_per_second: float | None = None
     permission_notes: str = ""
 

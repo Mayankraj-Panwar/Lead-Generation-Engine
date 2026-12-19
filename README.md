@@ -63,6 +63,10 @@ python -m hn_collector.cli --resume-run-id 1
 
 ## Errors, retries, and rate limiting
 
+Configuration precedence for `HNCollector`:
+- **`base_url`**: explicit collector `base_url` argument → selected adapter `SourceMetadata.base_url` → default HN base URL.
+- **`max_requests_per_second`**: explicit collector `max_requests_per_second` argument → selected adapter `SourceMetadata.max_requests_per_second` → unrestricted (`None`).
+
 Retryable failures use bounded retries with exponential backoff (`base_backoff * 2**attempt`):
 - Network errors (`httpx.NetworkError`) and timeouts (`httpx.TimeoutException`)
 - HTTP `429` responses (respects both numeric `Retry-After` seconds and HTTP-date `Retry-After` headers)

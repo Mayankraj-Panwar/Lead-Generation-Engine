@@ -12,13 +12,17 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
+from hn_collector.hashing import compute_raw_hash
 from hn_collector.models import CollectionSummary
 from hn_collector.sources import (
+    AdapterConfigError,
+    DisabledSourceError,
     DiscoveryError,
     HackerNewsAskAdapter,
     IngestedItem,
@@ -51,7 +55,7 @@ class _RetryingClientProxy:
         self._client = client
 
     async def get(self, path: str, **kwargs: Any) -> httpx.Response:
-        return await self._collector._request_response(self._client, path)
+        return await self._collector._request_response(self._client, path, **kwargs)
 
 
 class HNCollector:
@@ -61,7 +65,7 @@ class HNCollector:
         self,
         storage: PostgresStorage,
         *,
-        base_url: str = DEFAULT_BASE_URL,
+        base_url: str | None = None,
         source: str = DEFAULT_SOURCE,
         max_stories: int = 30,
         max_concurrency: int = 5,
@@ -91,10 +95,7 @@ class HNCollector:
             not math.isfinite(max_requests_per_second) or max_requests_per_second <= 0
         ):
             raise ValueError("max_requests_per_second must be finite and > 0")
-        if not base_url.endswith("/"):
-            base_url = f"{base_url}/"
         self.storage = storage
-        self.base_url = base_url
         self.source = source
         if adapter is not None:
             self.adapter = adapter
@@ -112,17 +113,67 @@ class HNCollector:
                         enabled=True,
                         supports_discovery=True,
                         supports_item_retrieval=True,
+                        base_url=DEFAULT_BASE_URL,
                         max_requests_per_second=max_requests_per_second,
                     )
                 )
             )
             self.adapter = default_registry.get(source)
+
+        # Validate both registry-resolved and directly injected adapters uniformly.
+        if not isinstance(self.adapter, SourceAdapter):
+            raise AdapterConfigError(
+                f"Adapter {self.adapter!r} does not implement the SourceAdapter protocol"
+            )
+        if not self.adapter.metadata.enabled:
+            raise DisabledSourceError(f"Source {self.adapter.metadata.source_id!r} is disabled")
+        if self.adapter.metadata.source_id != self.source:
+            raise AdapterConfigError(
+                f"Adapter source_id {self.adapter.metadata.source_id!r} does not match "
+                f"configured source {self.source!r}"
+            )
+
+        effective_base_url = (
+            base_url if base_url is not None else self.adapter.metadata.base_url
+        )
+        if not effective_base_url:
+            raise AdapterConfigError(
+                f"Source {self.source!r} has no configured base_url. "
+                "Set adapter.metadata.base_url or pass base_url explicitly."
+            )
+        parsed_url = urlsplit(effective_base_url)
+        if (
+            parsed_url.scheme not in ("http", "https")
+            or not parsed_url.netloc
+            or parsed_url.username is not None
+            or parsed_url.password is not None
+            or parsed_url.query
+            or parsed_url.fragment
+        ):
+            raise ValueError(
+                f"Invalid base_url {effective_base_url!r}: must be an http(s) URL "
+                "with a host and without credentials, query, or fragment"
+            )
+        if not effective_base_url.endswith("/"):
+            effective_base_url = f"{effective_base_url}/"
+        self.base_url = effective_base_url
+
+        effective_rps = (
+            max_requests_per_second
+            if max_requests_per_second is not None
+            else self.adapter.metadata.max_requests_per_second
+        )
+        if effective_rps is not None and (
+            not math.isfinite(effective_rps) or effective_rps <= 0
+        ):
+            raise ValueError("max_requests_per_second must be finite and > 0")
+
         self.max_stories = max_stories
         self.max_concurrency = max_concurrency
         self.timeout = httpx.Timeout(timeout)
         self.max_retries = max_retries
         self.base_backoff = base_backoff
-        self.max_requests_per_second = max_requests_per_second
+        self.max_requests_per_second = effective_rps
         self.lease_seconds = lease_seconds
         self.lease_renew_interval = lease_renew_interval
         self._external_client = client
@@ -139,15 +190,15 @@ class HNCollector:
         )
 
     async def _request_response(
-        self, client: httpx.AsyncClient, path: str
+        self, client: httpx.AsyncClient, path: str, **kwargs: Any
     ) -> httpx.Response:
-        """Fetch a relative path with rate limiting, bounded retries, and backoff."""
+        """Fetch a relative or absolute URL with rate limiting, bounded retries, and backoff."""
         last_error: Exception | None = None
 
         for attempt in range(self.max_retries + 1):
             await self._wait_for_rate_limit()
             try:
-                response = await client.get(path)
+                response = await client.get(path, **kwargs)
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
                 last_error = exc
                 if attempt >= self.max_retries:
@@ -308,6 +359,7 @@ class HNCollector:
                         status="failed",
                         last_error_category="database",
                         last_error_summary=type(exc).__name__,
+                        lease_token=lease_token,
                     )
                 async with lock:
                     summary.request_failures += 1
@@ -366,6 +418,36 @@ class HNCollector:
                     if run_stats is not None:
                         run_stats["failure_categories"][category] = (
                             run_stats["failure_categories"].get(category, 0) + 1
+                        )
+                return
+
+            # Enforce source identity and raw-payload hash integrity before persistence.
+            if (
+                ingested.source_id != self.source
+                or ingested.item_id != item_id
+                or ingested.raw_payload_hash != compute_raw_hash(ingested.raw_payload)
+            ):
+                logger.error(
+                    "Ingestion integrity mismatch for (%s, %d): got (%s, %d)",
+                    self.source,
+                    item_id,
+                    ingested.source_id,
+                    ingested.item_id,
+                )
+                if run_id is not None:
+                    self.storage.complete_checkpoint(
+                        run_id,
+                        item_id,
+                        status="failed",
+                        last_error_category="validation",
+                        last_error_summary="SourceIdentityMismatch",
+                        lease_token=lease_token,
+                    )
+                async with lock:
+                    summary.validation_failures += 1
+                    if run_stats is not None:
+                        run_stats["failure_categories"]["validation"] = (
+                            run_stats["failure_categories"].get("validation", 0) + 1
                         )
                 return
 

@@ -28,6 +28,7 @@ DEFAULT_HN_METADATA = SourceMetadata(
     enabled=True,
     supports_discovery=True,
     supports_item_retrieval=True,
+    base_url="https://hacker-news.firebaseio.com/v0/",
     max_requests_per_second=None,
     permission_notes=(
         "Uses the official read-only Hacker News Firebase API "
