@@ -17,8 +17,18 @@ import httpx
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
-from hn_collector.hashing import compute_hn_content_hash, compute_raw_hash
-from hn_collector.models import CollectionSummary, HNItem
+from hn_collector.models import CollectionSummary
+from hn_collector.sources import (
+    DiscoveryError,
+    HackerNewsAskAdapter,
+    IngestedItem,
+    InvalidSourceResponseError,
+    NormalizationError,
+    RetrievalError,
+    SourceAdapter,
+    SourceMetadata,
+    SourceRegistry,
+)
 from hn_collector.storage import PostgresStorage, RunOwnershipError, StorageError
 
 logger = logging.getLogger(__name__)
@@ -31,6 +41,17 @@ TERMINAL_STATUSES = frozenset({"deleted", "dead"})
 
 class NonRetryableError(Exception):
     """Raised when an error should not be retried."""
+
+
+class _RetryingClientProxy:
+    """Thin proxy exposing ``get(path)`` backed by HNCollector's retry/rate-limit loop."""
+
+    def __init__(self, collector: HNCollector, client: httpx.AsyncClient) -> None:
+        self._collector = collector
+        self._client = client
+
+    async def get(self, path: str, **kwargs: Any) -> httpx.Response:
+        return await self._collector._request_response(self._client, path)
 
 
 class HNCollector:
@@ -53,6 +74,8 @@ class HNCollector:
         client: httpx.AsyncClient | None = None,
         sleep_func: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock_func: Callable[[], float] = time.monotonic,
+        registry: SourceRegistry | None = None,
+        adapter: SourceAdapter | None = None,
     ) -> None:
         if max_stories < 0:
             raise ValueError("max_stories must be >= 0")
@@ -73,6 +96,27 @@ class HNCollector:
         self.storage = storage
         self.base_url = base_url
         self.source = source
+        if adapter is not None:
+            self.adapter = adapter
+        elif registry is not None:
+            self.adapter = registry.get(source)
+        else:
+            default_registry = SourceRegistry()
+            default_registry.register(
+                HackerNewsAskAdapter(
+                    SourceMetadata(
+                        source_id=source,
+                        name="Hacker News Ask HN",
+                        description="Official Hacker News Firebase API Ask HN stories.",
+                        collection_method="api",
+                        enabled=True,
+                        supports_discovery=True,
+                        supports_item_retrieval=True,
+                        max_requests_per_second=max_requests_per_second,
+                    )
+                )
+            )
+            self.adapter = default_registry.get(source)
         self.max_stories = max_stories
         self.max_concurrency = max_concurrency
         self.timeout = httpx.Timeout(timeout)
@@ -94,14 +138,10 @@ class HNCollector:
             headers={"Accept": "application/json"},
         )
 
-    async def _request_json(
+    async def _request_response(
         self, client: httpx.AsyncClient, path: str
-    ) -> tuple[Any, str, datetime]:
-        """Fetch a relative path with bounded retries and exponential backoff.
-
-        Returns ``(parsed_json, raw_text, observed_at)`` where ``observed_at``
-        is the UTC timestamp captured immediately after reading the response.
-        """
+    ) -> httpx.Response:
+        """Fetch a relative path with rate limiting, bounded retries, and backoff."""
         last_error: Exception | None = None
 
         for attempt in range(self.max_retries + 1):
@@ -155,22 +195,25 @@ class HNCollector:
                 continue
 
             if response.status_code >= 400:
-                raise NonRetryableError(
-                    f"HTTP {response.status_code} for {path}"
-                )
+                raise NonRetryableError(f"HTTP {response.status_code} for {path}")
 
-            raw_text = response.text
-            try:
-                parsed = response.json()
-            except (json.JSONDecodeError, ValueError) as exc:
-                raise NonRetryableError(f"Invalid JSON for {path}: {exc}") from exc
-
-            observed_at = datetime.now(timezone.utc)
-            return parsed, raw_text, observed_at
+            return response
 
         if last_error is not None:
             raise last_error
         raise RuntimeError(f"Exhausted retries for {path}")
+
+    async def _request_json(
+        self, client: httpx.AsyncClient, path: str
+    ) -> tuple[Any, str, datetime]:
+        """Fetch a relative path and return ``(parsed_json, raw_text, observed_at)``."""
+        response = await self._request_response(client, path)
+        raw_text = response.text
+        try:
+            parsed = response.json()
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise NonRetryableError(f"Invalid JSON for {path}: {exc}") from exc
+        return parsed, raw_text, datetime.now(timezone.utc)
 
     async def _wait_for_rate_limit(self) -> None:
         if self.max_requests_per_second is None:
@@ -205,25 +248,22 @@ class HNCollector:
         return max(0.0, delta)
 
     async def discover_story_ids(self, client: httpx.AsyncClient) -> list[int]:
-        """Fetch and validate the Ask HN story ID list."""
-        parsed, _, _ = await self._request_json(client, "askstories.json")
-        if not isinstance(parsed, list):
-            raise NonRetryableError(
-                f"Expected list of story IDs, got {type(parsed).__name__}"
-            )
-        story_ids = [item for item in parsed if isinstance(item, int) and not isinstance(item, bool)]
-        if len(story_ids) != len(parsed):
-            raise NonRetryableError("Story ID list contained non-integer values")
-        # Deduplicate while preserving order so duplicate feed IDs cannot inflate counters
-        unique_ids = list(dict.fromkeys(story_ids))
-        return unique_ids[: self.max_stories]
+        """Fetch and validate candidate IDs through the configured SourceAdapter."""
+        proxy = _RetryingClientProxy(self, client)
+        return await self.adapter.discover_ids(proxy, max_items=self.max_stories)  # type: ignore[arg-type]
 
     @staticmethod
     def _classify_request_error(exc: Exception) -> str:
+        if isinstance(exc, (DiscoveryError, RetrievalError)) and exc.__cause__ is not None:
+            exc = exc.__cause__  # type: ignore[assignment]
         if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError)):
             return "network_timeout"
         if isinstance(exc, httpx.HTTPStatusError):
             return "http_api"
+        if isinstance(exc, InvalidSourceResponseError):
+            return "invalid_response"
+        if isinstance(exc, NormalizationError):
+            return "validation"
         if isinstance(exc, NonRetryableError):
             msg = str(exc)
             if msg.startswith("HTTP "):
@@ -276,17 +316,40 @@ class HNCollector:
                             run_stats["failure_categories"].get("database", 0) + 1
                         )
                 return
-            if existing_status in TERMINAL_STATUSES:
+            if existing_status in self.adapter.terminal_statuses:
                 if run_id is not None:
-                    self.storage.complete_checkpoint(run_id, item_id, status="skipped")
+                    self.storage.complete_checkpoint(
+                        run_id, item_id, status="skipped", lease_token=lease_token
+                    )
                 async with lock:
                     summary.existing_skipped += 1
                 return
+            proxy = _RetryingClientProxy(self, client)
             try:
-                parsed, raw_text, observed_at = await self._request_json(
-                    client, f"item/{item_id}.json"
-                )
-            except (httpx.HTTPError, NonRetryableError) as exc:
+                ingested = await self.adapter.fetch_item(proxy, item_id)  # type: ignore[arg-type]
+            except (InvalidSourceResponseError, NormalizationError) as exc:
+                logger.error("Validation failed for item %d: %s", item_id, exc)
+                category = self._classify_request_error(exc)
+                if run_id is not None:
+                    self.storage.complete_checkpoint(
+                        run_id,
+                        item_id,
+                        status="failed",
+                        last_error_category=category,
+                        last_error_summary=type(exc).__name__,
+                        lease_token=lease_token,
+                    )
+                async with lock:
+                    if isinstance(exc, InvalidSourceResponseError) and "Invalid JSON" in str(exc):
+                        summary.request_failures += 1
+                    else:
+                        summary.validation_failures += 1
+                    if run_stats is not None:
+                        run_stats["failure_categories"][category] = (
+                            run_stats["failure_categories"].get(category, 0) + 1
+                        )
+                return
+            except (httpx.HTTPError, NonRetryableError, RetrievalError) as exc:
                 logger.error("Request failed for item %d: %s", item_id, exc)
                 category = self._classify_request_error(exc)
                 if run_id is not None:
@@ -296,6 +359,7 @@ class HNCollector:
                         status="failed",
                         last_error_category=category,
                         last_error_summary=type(exc).__name__,
+                        lease_token=lease_token,
                     )
                 async with lock:
                     summary.request_failures += 1
@@ -305,104 +369,41 @@ class HNCollector:
                         )
                 return
 
-            raw_hash = compute_raw_hash(raw_text)
-
             try:
-                if parsed is None:
+                if ingested.status == "temporarily_unavailable":
                     self.storage.record_observation(
                         source=self.source,
                         item_id=item_id,
-                        raw_payload=raw_text,
-                        raw_payload_hash=raw_hash,
+                        raw_payload=ingested.raw_payload,
+                        raw_payload_hash=ingested.raw_payload_hash,
                         content_hash=None,
                         status="temporarily_unavailable",
-                        observed_at=observed_at,
+                        observed_at=ingested.observed_at,
                         attempt_id=attempt_id,
                         run_id=run_id,
                         lease_token=lease_token,
                     )
                     if run_id is not None:
                         self.storage.complete_checkpoint(
-                            run_id, item_id, status="succeeded", fetched=True
+                            run_id,
+                            item_id,
+                            status="succeeded",
+                            fetched=True,
+                            lease_token=lease_token,
                         )
                     async with lock:
                         summary.unavailable_items += 1
                     return
 
-                if not isinstance(parsed, dict):
-                    logger.error(
-                        "Unexpected item shape for %d: %s",
-                        item_id,
-                        type(parsed).__name__,
-                    )
-                    if run_id is not None:
-                        self.storage.complete_checkpoint(
-                            run_id,
-                            item_id,
-                            status="failed",
-                            last_error_category="invalid_response",
-                            last_error_summary="UnexpectedItemShape",
-                        )
-                    async with lock:
-                        summary.validation_failures += 1
-                        if run_stats is not None:
-                            run_stats["failure_categories"]["invalid_response"] = (
-                                run_stats["failure_categories"].get("invalid_response", 0) + 1
-                            )
-                    return
-
-                try:
-                    item = HNItem.model_validate(parsed)
-                except ValidationError as exc:
-                    logger.error("Validation failed for item %d: %s", item_id, exc)
-                    if run_id is not None:
-                        self.storage.complete_checkpoint(
-                            run_id,
-                            item_id,
-                            status="failed",
-                            last_error_category="validation",
-                            last_error_summary="ValidationError",
-                        )
-                    async with lock:
-                        summary.validation_failures += 1
-                        if run_stats is not None:
-                            run_stats["failure_categories"]["validation"] = (
-                                run_stats["failure_categories"].get("validation", 0) + 1
-                            )
-                    return
-
-                if item.id != item_id:
-                    logger.error(
-                        "Mismatched item ID: requested %d, got %d",
-                        item_id,
-                        item.id,
-                    )
-                    if run_id is not None:
-                        self.storage.complete_checkpoint(
-                            run_id,
-                            item_id,
-                            status="failed",
-                            last_error_category="validation",
-                            last_error_summary="MismatchedItemId",
-                        )
-                    async with lock:
-                        summary.validation_failures += 1
-                        if run_stats is not None:
-                            run_stats["failure_categories"]["validation"] = (
-                                run_stats["failure_categories"].get("validation", 0) + 1
-                            )
-                    return
-
-                if item.is_unavailable:
-                    unavailable_status = "deleted" if item.deleted else "dead"
+                if ingested.status in self.adapter.terminal_statuses:
                     self.storage.record_observation(
                         source=self.source,
                         item_id=item_id,
-                        raw_payload=raw_text,
-                        raw_payload_hash=raw_hash,
+                        raw_payload=ingested.raw_payload,
+                        raw_payload_hash=ingested.raw_payload_hash,
                         content_hash=None,
-                        status=unavailable_status,
-                        observed_at=observed_at,
+                        status=ingested.status,
+                        observed_at=ingested.observed_at,
                         attempt_id=attempt_id,
                         run_id=run_id,
                         lease_token=lease_token,
@@ -419,15 +420,14 @@ class HNCollector:
                         summary.unavailable_items += 1
                     return
 
-                content_hash = compute_hn_content_hash(parsed)
                 result = self.storage.record_observation(
                     source=self.source,
                     item_id=item_id,
-                    raw_payload=raw_text,
-                    raw_payload_hash=raw_hash,
-                    content_hash=content_hash,
+                    raw_payload=ingested.raw_payload,
+                    raw_payload_hash=ingested.raw_payload_hash,
+                    content_hash=ingested.content_hash,
                     status="collected",
-                    observed_at=observed_at,
+                    observed_at=ingested.observed_at,
                     attempt_id=attempt_id,
                     run_id=run_id,
                     lease_token=lease_token,
@@ -620,7 +620,7 @@ class HNCollector:
         else:
             try:
                 story_ids = await self.discover_story_ids(client)
-            except (httpx.HTTPError, NonRetryableError) as exc:
+            except (httpx.HTTPError, NonRetryableError, DiscoveryError, InvalidSourceResponseError) as exc:
                 logger.error("Story discovery failed: %s", exc)
                 summary.request_failures += 1
                 if run_stats is not None:
